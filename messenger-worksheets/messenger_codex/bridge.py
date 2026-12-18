@@ -136,6 +136,8 @@ def model_failure(error: Exception) -> tuple[str, str]:
         text = "Задача остановлена по команде /stop."
     elif reason in {"timed_out", "worker_http_504", "worker_timeout"}:
         text = "Время выполнения запроса истекло. Готовый результат не получен."
+    elif reason == "input_materials_unavailable":
+        text = "Не удалось скачать или сохранить вложения этого сообщения. Обработка остановлена до обращения к модели, чтобы не потерять материалы. Попробуйте отправить вложение ещё раз."
     else:
         text = "Запрос завершился ошибкой обработки. Готовый результат не получен."
     return reason, text
@@ -410,11 +412,13 @@ class Messenger:
         return sorted(messages.items())
 
     def context_messages(self, parent: int, before: int, after: int = 0) -> list[tuple[int, dict]]:
-        """Прочитать исходный запрос и ограниченный хвост истории одного треда.
+        """Прочитать исходный запрос и все доступные страницы истории треда.
 
         Параметры: parent — точный timestamp корня; before — исключительная
         верхняя граница текущего запроса; after — барьер последнего сброса.
-        Возвращает до 41 нормализованного сообщения строго между границами.
+        Возвращает нормализованные сообщения строго между границами, включая
+        корень. Ограничение в 1000 страниц защищает от бесконечной истории;
+        исчерпание вызывает ошибку вместо тихого сокращения переписки.
         Выполняет только read-only запросы message_info/history текущего чата.
         Ошибки источника передаются вызывающему коду; чужие чаты не читаются.
         """
@@ -422,23 +426,35 @@ class Messenger:
         if after < parent < before:
             result[parent] = self.client._message_info(self.chat, parent)
         chat = self.feed(parent)
-        response = self.client.fanout("history", {
-            "ChatId": chat, "Limit": 40, "MaxTimestamp": before,
-            "MinTimestamp": max(after, parent) + 1,
-        })
-        rooms = response.get("Chats")
-        if (response.get("Status") not in (None, 0, "Success")
-                or response.get("ErrorInfos") or not isinstance(rooms, list)
-                or len(rooms) != 1 or rooms[0].get("ChatId") != chat
-                or rooms[0].get("Status") not in (None, 0, "Success")):
-            raise RuntimeError("unexpected Messenger context response")
-        for raw in (rooms[0].get("Messages") or [])[:40]:
-            server = raw.get("ServerMessage") or raw
-            stamp = (server.get("ServerMessageInfo") or {}).get("Timestamp")
-            if type(stamp) is not int:
-                raise RuntimeError("context message timestamp is missing")
-            if max(after, parent) < stamp < before:
-                result[stamp] = self.render(raw)
+        upper = before
+        for _ in range(1000):
+            response = self.client.fanout("history", {
+                "ChatId": chat, "Limit": PAGE_SIZE, "MaxTimestamp": upper,
+                "MinTimestamp": max(after, parent) + 1,
+            })
+            rooms = response.get("Chats")
+            if (response.get("Status") not in (None, 0, "Success")
+                    or response.get("ErrorInfos") or not isinstance(rooms, list)
+                    or len(rooms) != 1 or rooms[0].get("ChatId") != chat
+                    or rooms[0].get("Status") not in (None, 0, "Success")):
+                raise RuntimeError("unexpected Messenger context response")
+            page = rooms[0].get("Messages") or []
+            oldest = upper
+            for raw in page:
+                server = raw.get("ServerMessage") or raw
+                stamp = (server.get("ServerMessageInfo") or {}).get("Timestamp")
+                if type(stamp) is not int:
+                    raise RuntimeError("context message timestamp is missing")
+                if max(after, parent) < stamp < upper:
+                    result[stamp] = self.render(raw)
+                    oldest = min(oldest, stamp)
+            if len(page) < PAGE_SIZE:
+                break
+            if oldest >= upper:
+                raise RuntimeError("Messenger context pagination did not advance")
+            upper = oldest
+        else:
+            raise RuntimeError("Messenger context history page limit exceeded")
         return sorted(result.items())
 
     def send(self, parent: int, reply: str, payload_id: str) -> int:
@@ -587,6 +603,61 @@ class Messenger:
             raise ArtifactDeliveryError("document_send_failed") from error
         if result["outcome"] not in {"confirmed", "duplicate"}:
             raise ArtifactDeliveryError("document_delivery_unconfirmed")
+
+    def download_attachments(self, media: list[dict], directory: Path) -> tuple[Path, ...]:
+        """Скачать исходные изображения и документы без доверия имени или размеру.
+
+        Поддерживает нормализованный media и прежний gallery_item. Каждый
+        файл получает безопасный порядковый префикс перед исходным basename.
+        Метаданные не считаются доказательством размера: download_media
+        ограничивает фактические bytes, затем проверяется regular/nlink=1.
+
+        Общий бюджет одного сообщения — 50 MiB, до 64 вложений. Неизвестный
+        тип, отсутствие file_id, опасное имя или недоступный документ дают
+        исключение; файл не пропускается молча. OAuth не попадает в argv,
+        исходники не исполняются и в диагностике не цитируются.
+        """
+        if not isinstance(media, list) or len(media) > 64:
+            raise ValueError("incoming_attachment_count_exceeded")
+        paths = []
+        remaining = 50 * 1024 * 1024
+        for index, item in enumerate(media, 1):
+            if not isinstance(item, dict):
+                raise ValueError("incoming_attachment_metadata_invalid")
+            kind = item.get("kind") or item.get("type")
+            image = item.get("Image") if kind == "gallery_item" else item
+            if kind not in {"image", "gallery", "gallery_item", "document", "file"} or not isinstance(image, dict):
+                raise ValueError("incoming_attachment_type_unsupported")
+            info = image.get("FileInfo") or {}
+            if not isinstance(info, dict):
+                raise ValueError("incoming_attachment_metadata_invalid")
+            file_id = item.get("file_id") or info.get("Id2")
+            original = item.get("name") or info.get("Name") or f"attachment-{index}.bin"
+            size = item.get("size") if "size" in item else info.get("Size")
+            if not isinstance(file_id, str) or not file_id:
+                raise ValueError("incoming_attachment_unavailable")
+            if (not isinstance(original, str) or original in {".", ".."}
+                    or Path(original).name != original or "\\" in original
+                    or any(ord(char) < 32 or ord(char) == 127 for char in original)
+                    or len(original.encode("utf-8")) > 180):
+                raise ValueError("incoming_attachment_name_invalid")
+            if not remaining or (type(size) is int and size > remaining):
+                raise ValueError("incoming_attachment_budget_exceeded")
+            path = directory / f"{index:03d}-{original}"
+            fields = {"target": str(path), "max_bytes": remaining}
+            preview = self.client.download_media(file_id, **fields)
+            self.client.download_media(file_id, **fields, confirm_fingerprint=preview["fingerprint"])
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                metadata = os.fstat(descriptor)
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size > remaining:
+                    raise ValueError("incoming_attachment_file_invalid")
+                os.fchmod(descriptor, 0o600)
+                remaining -= metadata.st_size
+            finally:
+                os.close(descriptor)
+            paths.append(path)
+        return tuple(paths)
 
     def download_images(self, media: list[dict], directory: Path) -> tuple[Path, ...]:
         """Скачать допустимые изображения сообщения в ограниченный временный каталог.
@@ -824,10 +895,14 @@ class Bridge:
         return self.thread_context
 
     def _prepare_thread_context(self, parent: int, stamp: int, message: dict) -> dict:
-        """Сохранить запрос и подготовить ограниченную историю до запуска RPC.
+        """Сохранить запрос, полный архив и ограниченный модельный контекст.
 
         Корень сообщения основного чата образует отдельный контекст. При первом
-        обращении в существующем треде читается его корень и хвост истории.
+        обращении в существующем треде читаются корень и все страницы истории.
+        Отдельный archive-флаг запускает миграцию прежнего initialized-треда.
+        Вложения текущего сообщения и истории сохраняются до удаления
+        временных скачиваний. Snapshot содержит полный JSONL, индекс файлов,
+        reset-барьер и безопасные коды недоступных материалов.
         Комментарии и служебные статусы исключаются; ответы assistant сохраняются
         без фильтрации кода. Возвращает копию сообщения с внутренним snapshot,
         который разрешено читать в transfer без обращения к SQLite.
@@ -838,7 +913,9 @@ class Bridge:
 
         store = self._context_store()
         thread = parent or stamp
-        if not store.is_initialized(thread):
+        needs_archive = not store.archive_initialized(thread)
+        bootstrap_error = False
+        if not store.is_initialized(thread) or needs_archive:
             initialized = True
             if parent and callable(getattr(self.messenger, "context_messages", None)):
                 try:
@@ -847,14 +924,13 @@ class Bridge:
                         raise ValueError("invalid Messenger context history")
                 except Exception as error:
                     initialized = False
+                    bootstrap_error = True
                     history = []
                     print(f"thread_context_bootstrap_failed {type(error).__name__}", flush=True)
                 for previous_stamp, previous in history:
-                    if previous.get("deleted"):
+                    if previous.get("deleted") or previous.get("system_event"):
                         continue
                     text = previous.get("text") or ""
-                    if not isinstance(text, str) or not text.strip():
-                        continue
                     if previous.get("author_guid") == self.messenger.identity.get("guid"):
                         payload = previous.get("payload_id")
                         service_payload = payload and self.db.execute(
@@ -870,15 +946,60 @@ class Bridge:
                         role = "assistant"
                     else:
                         role = "user"
+                        if message_prompt(previous, parent) is None:
+                            continue
                         if chat_command(text) in {"stop", "status", "reset", "help", "model", "models", "effort", "efforts"}:
                             continue
+                    self._archive_message_materials(store, thread, previous_stamp, previous.get("media", []))
+                    if not isinstance(text, str) or not text.strip():
+                        continue
                     store.remember(thread, previous_stamp, role, text)
             if initialized:
                 store.mark_initialized(thread)
+                store.mark_archive_initialized(thread)
+        else:
+            for pending_stamp, pending_media in store.pending_materials(thread, stamp):
+                self._archive_message_materials(store, thread, pending_stamp, pending_media)
+        self._archive_message_materials(store, thread, stamp, message.get("media", []))
         store.remember(thread, stamp, "user", message.get("text") or "")
         snapshot = store.snapshot(thread, before=stamp)
+        snapshot["archive"] = store.archive_snapshot(thread, stamp)
+        snapshot["task"] = bool(snapshot.get("task", False) or snapshot["archive"]["files"])
+        snapshot["cutoff"] = store.cutoff(thread)
+        snapshot["material_errors"] = store.material_errors(thread, stamp)
+        if bootstrap_error:
+            snapshot["material_errors"].append({"stamp": parent, "code": "history_archive_incomplete", "attempts": 1})
         self.db.commit()
         return {**message, "_thread_context": snapshot}
+
+    def _archive_message_materials(self, store, thread: int, stamp: int, media: list[dict]) -> None:
+        """Сохранить все вложения хода и записать явный результат загрузки.
+
+        Скачать документ разрешено только в приватный TemporaryDirectory;
+        архив создаёт проверенную собственную копию до удаления временного
+        источника. Старые удачные материалы не скачиваются повторно.
+        Ошибка одного сообщения не скрывает остальные: хранится безопасный
+        код и ограниченная очередь повторов, без OAuth или тела исключения.
+        """
+        if not media or stamp <= store.cutoff(thread) or store.materials_complete(thread, stamp):
+            return
+        try:
+            coordinates = getattr(self, "_context_progress", None)
+            if coordinates is not None:
+                try:
+                    self.progress(*coordinates, "Сообщение принято в обработку …")
+                except Exception as error:
+                    print(f"context_progress_failed {type(error).__name__}", flush=True)
+            with TemporaryDirectory(prefix="messenger-thread-input-") as directory:
+                paths = self.messenger.download_attachments(media, Path(directory))
+                if not isinstance(paths, tuple) or not all(isinstance(path, Path) for path in paths):
+                    raise ValueError("invalid_attachment_download_result")
+                store.archive_files(thread, stamp, paths)
+            store.record_materials(thread, stamp, media)
+        except Exception as error:
+            code = "material_archive_capacity_exceeded" if isinstance(error, ValueError) and "capacity exceeded" in str(error) else "material_download_failed"
+            store.record_materials(thread, stamp, media, code)
+            print(f"thread_materials_unavailable timestamp_us={stamp} code={code}", flush=True)
 
     @staticmethod
     def _is_context_service_message(text: str) -> bool:
@@ -1180,9 +1301,6 @@ class Bridge:
         if prompt is None:
             return session
         message = {**message, "text": strip_prompt_comments(message.get("text") or "")}
-        if self.uses_thread_context:
-            message = self._prepare_thread_context(parent, stamp, message)
-            session = None
         delivery_parent = self._delivery_parent(parent, stamp)
         record = self.db.execute(
             "SELECT payload, draft, failed FROM replies WHERE parent = ? AND incoming = ?",
@@ -1206,6 +1324,15 @@ class Bridge:
             print(f"message_accepted timestamp_us={stamp}", flush=True)
             files = ()
             try:
+                if self.uses_thread_context:
+                    self._context_progress = (parent, stamp, delivery_parent)
+                    try:
+                        message = self._prepare_thread_context(parent, stamp, message)
+                    finally:
+                        self._context_progress = None
+                    session = None
+                if any(item.get("stamp") == stamp for item in message.get("_thread_context", {}).get("material_errors", ())):
+                    raise CodexTurnError("input_materials_unavailable")
                 if self._is_owner_task(message):
                     draft, files = self._task(parent, stamp, message, delivery_parent=delivery_parent)
                 else:

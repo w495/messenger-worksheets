@@ -85,7 +85,8 @@ systemd-analyze verify \
 # не читали и не обрабатывали одни и те же сообщения чата.
 for module in bot_api bot_gateway codex_rpc codex_worker model_http \
   model_cards model_catalog model_presentation text_messages \
-  personal_messenger worksheet thread_context chat_commands \
+  personal_messenger worksheet thread_context thread_workspace \
+  chat_commands \
   request_options process_supervisor cloud_gateway; do
   install -m 0644 -o root -g root \
     "${package}/messenger_worksheets/${module}.py" \
@@ -146,7 +147,8 @@ for operation in status check-messenger-api check-messenger-local \
   check-messenger-local-cleanroom check-tls-isolation \
   diagnose-openai diagnose-sandbox doctor-openai login-codex \
   smoke-api smoke-local set-native-codex login-sandbox-admin \
-  smoke-sandbox smoke-sandbox-task smoke-sandbox-link smoke-controls \
+  smoke-sandbox smoke-sandbox-task smoke-thread-workspace \
+  smoke-sandbox-link smoke-controls \
   smoke-models set-profile-gpt-5.3-codex-high \
   start-worker-api restart-worker-api stop-worker-api \
   start-worker-local restart-worker-local stop-worker-local \

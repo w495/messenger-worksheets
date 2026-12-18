@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+import json
 import os
 from pathlib import Path
+import time
 import uuid
 from urllib.request import ProxyHandler, build_opener
 
-from messenger_worksheets.codex_rpc import submit
+from messenger_worksheets.codex_rpc import submit, workspace_request
+from messenger_worksheets.thread_workspace import ThreadScope
 from messenger_worksheets.worksheet import NoRedirect
 
 
@@ -49,6 +53,46 @@ def load_rpc_environment(env_file: Path) -> None:
         raise RuntimeError("gateway environment is incomplete")
 
 
+def smoke_thread_workspace() -> None:
+    """Проверить два реальных хода Codex в одной постоянной папке.
+
+    Использует отдельный синтетический chat ID, свежую временную метку и
+    искусственный исходник. Переписка участников и их рабочие файлы не
+    читаются. Первый ход сохраняет промежуточную работу, второй обязан
+    прочитать её без повторной передачи. Файлы текущих ответов различаются.
+
+    Ошибка проверки передаётся вызывающему; печатается только общий итог,
+    без transport token, текста модели и пользовательских путей.
+    """
+    endpoint = os.environ["WORKSHEET_CODEX_WORKER_URL"]
+    stamp = time.time_ns() // 1000
+    scope = ThreadScope("0/0/00000000-0000-4000-8000-000000000001", stamp).encode()
+    source = ("THREAD_SOURCE_" + uuid.uuid4().hex).encode("ascii")
+    intermediate = "THREAD_WORK_" + uuid.uuid4().hex
+    workspace_request(endpoint, scope, files=[{
+        "name": "source.txt", "original_name": "source.txt",
+        "data": base64.b64encode(source).decode(), "digest": hashlib.sha256(source).hexdigest(),
+    }], transcript=json.dumps({"stamp": stamp, "role": "user", "text": "Проверка постоянной папки треда"}, ensure_ascii=False) + "\n")
+    prompts = (
+        "Прочитай input/history/source.txt. В корне рабочей папки сохрани "
+        "remembered.txt с точным текстом " + intermediate + ". В каталоге результатов "
+        "текущего хода создай first.txt с точными bytes прочитанного source.txt.",
+        "Прочитай input/history/source.txt и remembered.txt из корня этой "
+        "рабочей папки. В каталоге результатов текущего хода создай second.txt: "
+        "точные bytes source.txt, затем перевод строки, затем точные bytes remembered.txt. "
+        "Не создавай remembered.txt заново: если его нет, сообщи об ошибке.",
+    )
+    for index, prompt in enumerate(prompts):
+        result = submit(endpoint, str(uuid.uuid4()), {
+            "text": prompt, "task": True, "session": None, "images": [], "thread": scope,
+        })
+        files = {item["name"]: base64.b64decode(item["data"], validate=True) for item in result["files"]}
+        expected = {"first.txt": source} if index == 0 else {"second.txt": source + b"\n" + intermediate.encode("ascii")}
+        if result["session"] is not None or set(files) != set(expected) or any(files[name].strip() != value for name, value in expected.items()):
+            raise RuntimeError("persistent thread workspace smoke failed")
+    print("worker_thread_workspace_smoke_test_ok sources=yes intermediate=yes outputs=separate")
+
+
 def main() -> None:
     """Выполнить chat/task RPC smoke либо проверку скачивания публичного URL.
 
@@ -71,8 +115,12 @@ def main() -> None:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--task", action="store_true")
     modes.add_argument("--external-link", action="store_true")
+    modes.add_argument("--thread-workspace", action="store_true")
     args = parser.parse_args()
     load_rpc_environment(args.environment_file)
+    if args.thread_workspace:
+        smoke_thread_workspace()
+        return
     expected_link_content = None
     if args.external_link:
         with build_opener(ProxyHandler({}), NoRedirect()).open(

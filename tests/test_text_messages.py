@@ -183,6 +183,10 @@ class ReplyTextDeliveryTest(unittest.TestCase):
         ]
         store = Mock()
         store.is_initialized.return_value = False
+        store.archive_initialized.return_value = False
+        store.archive_snapshot.return_value = {"transcript": "", "files": []}
+        store.material_errors.return_value = []
+        store.cutoff.return_value = 0
         store.snapshot.return_value = {}
         self.bridge._context_store = Mock(return_value=store)
         self.bridge._prepare_thread_context(100, 300, {"text": "followup"})

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import fcntl
+import hashlib
 import os
 from pathlib import Path
 import sqlite3
@@ -22,6 +23,7 @@ from .codex_rpc import submit
 from .chat_commands import ChatCommandMixin, COMMAND_POLL_SECONDS
 from .codex_worker import MAX_RESULT_BYTES
 from .personal_messenger import CHAT, PersonalMessenger
+from .thread_workspace import ThreadScope
 
 
 FORMATS = {".png": "png", ".jpg": "jpeg", ".gif": "gif", ".webp": "webp"}
@@ -106,6 +108,63 @@ class CloudBridge(ChatCommandMixin, Bridge):
                 os.close(descriptor)
         return files
 
+    def _sync_thread_workspace(
+        self, parent: int, stamp: int, snapshot: dict, endpoint: str,
+        *, transport_token: str | None, ca_file: str | None,
+    ) -> dict:
+        """Передать все материалы треда пакетами, не обрезая архив до prompt-квоты.
+
+        Сначала запрашивается опись worker. Уже имеющиеся файлы с тем же
+        SHA-256 не загружаются заново. Остальные проверяются при чтении и
+        передаются пакетами до 32 файлов и 50 МиБ. Полная очищенная переписка
+        обновляется после успешной синхронизации файлов, до вызова модели.
+
+        Snapshot создаётся в основном потоке gateway; этот метод не трогает
+        SQLite. Пути gateway остаются локальными, worker получает только
+        канонический chat ID, время корня и проверенные данные файлов.
+        Любой сбой останавливает запрос вместо запуска модели без материалов.
+        """
+        archive = snapshot["archive"]
+        chat = getattr(self.messenger, "chat", CHAT)
+        scope = ThreadScope(chat, parent or stamp, snapshot.get("cutoff", 0)).encode()
+        connection = {"transport_token": transport_token, "ca_file": ca_file}
+        inventory = codex_rpc.workspace_request(endpoint, scope, **connection)
+        known = {}
+        for item in inventory["files"]:
+            if (not isinstance(item, dict) or set(item) != {"name", "digest"}
+                    or not isinstance(item["name"], str) or not isinstance(item["digest"], str)
+                    or len(item["digest"]) != 64 or item["name"] in known):
+                raise ValueError("invalid thread material inventory")
+            known[item["name"]] = item["digest"]
+        batch, size = [], 0
+
+        def send_batch(items: list[dict]) -> None:
+            """Проверить хеши одного пакета и записать его в тот же workspace."""
+            encoded = self._history_files({"files": items})
+            for record, origin in zip(encoded, items, strict=True):
+                digest = hashlib.sha256(base64.b64decode(record["data"], validate=True)).hexdigest()
+                if digest != origin["digest"]:
+                    raise ValueError("thread material digest changed")
+                record["digest"] = digest
+            codex_rpc.workspace_request(endpoint, scope, files=encoded, **connection)
+
+        for item in archive["files"]:
+            if known.get(item["name"]) == item["digest"]:
+                continue
+            if type(item["size"]) is not int or not 0 <= item["size"] <= MAX_RESULT_BYTES:
+                raise ValueError("thread material exceeds transfer limit")
+            if batch and (len(batch) == 32 or size + item["size"] > MAX_RESULT_BYTES):
+                send_batch(batch)
+                batch, size = [], 0
+            batch.append(item)
+            size += item["size"]
+        if batch:
+            send_batch(batch)
+        codex_rpc.workspace_request(
+            endpoint, scope, files=[], transcript=archive["transcript"], **connection,
+        )
+        return scope
+
     def transfer(
         self, parent: int, stamp: int, message: dict, *, task: bool, session: str | None,
         worker_url: str | None = None, transport_token: str | None = None,
@@ -137,7 +196,17 @@ class CloudBridge(ChatCommandMixin, Bridge):
             if snapshot is not None:
                 job["session"] = None
                 job["context"] = snapshot["messages"]
-                job["history_files"] = self._history_files(snapshot) if task else []
+                if snapshot.get("material_errors"):
+                    job["material_errors"] = list(snapshot["material_errors"][-128:])
+                if "archive" in snapshot:
+                    job["thread"] = self._sync_thread_workspace(
+                        parent, stamp, snapshot,
+                        worker_url or os.environ["WORKSHEET_CODEX_WORKER_URL"],
+                        transport_token=transport_token, ca_file=ca_file,
+                    )
+                    job["history_files"] = []
+                else:
+                    job["history_files"] = self._history_files(snapshot) if task else []
             if message.get("_model_options"):
                 job["options"] = dict(message["_model_options"])
             identifier = self._job_identifier(parent, stamp)

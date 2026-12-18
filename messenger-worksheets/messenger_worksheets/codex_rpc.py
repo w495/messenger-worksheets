@@ -26,6 +26,8 @@ from .worksheet import NoRedirect
 
 
 JOB_PATH = "/v1/codex-worksheet-jobs"
+WORKSPACE_PATH = JOB_PATH + "/workspace"
+WORKSPACE_REPLY_BYTES = 8 * 1024 * 1024
 MAX_INPUT_BYTES = ((MAX_IMAGE_BYTES + MAX_HISTORY_BYTES + 2) // 3) * 4 + 512 * 1024
 MAX_OUTPUT_BYTES = ((MAX_RESULT_BYTES + 2) // 3) * 4 + 128 * 1024
 TRANSPORT_KEY = "WORKSHEET_CODEX_TRANSPORT_TOKEN"
@@ -168,6 +170,47 @@ def control_request(
         result = json.loads(check_size(response.read(max_bytes + 1), max_bytes))
     if not isinstance(result, dict):
         raise ValueError("invalid worker control result")
+    return result
+
+
+def workspace_request(
+    endpoint: str, scope: dict, *, files: list[dict] | None = None,
+    transcript: str | None = None, transport_token: str | None = None,
+    ca_file: str | None = None,
+) -> dict:
+    """Синхронизировать архив треда с тем же аутентифицированным worker.
+
+    Без ``files`` и ``transcript`` запрашивается опись уже сохранённых
+    материалов. Остальные вызовы отправляют не более одного ограниченного
+    пакета файлов и полный очищенный журнал. Имена локальных путей gateway
+    не передаются. Модель при этом не запускается.
+
+    HTTPS, CA, запрет перенаправлений и транспортный токен совпадают с job
+    RPC. Ответ ограничен восемью МиБ, один запрос — двумя минутами. Ошибки
+    синхронизации не подменяются пустой историей или успешной отправкой.
+    """
+    from .thread_workspace import ThreadScope
+
+    url = urlsplit(endpoint)
+    if (url.scheme != "https" or not url.hostname or url.username is not None
+            or url.password is not None or url.query or url.fragment or url.path != JOB_PATH):
+        raise ValueError("invalid worksheet worker address")
+    payload = {"thread": ThreadScope.decode(scope).encode()}
+    if files is not None:
+        payload["files"] = files
+    if transcript is not None:
+        payload["transcript"] = transcript
+    body = check_size(json.dumps(payload, ensure_ascii=False).encode(), MAX_INPUT_BYTES)
+    context = ssl.create_default_context(cafile=ca_file or os.environ["WORKSHEET_CODEX_WORKER_CA"])
+    opener = build_opener(NoRedirect(), HTTPSHandler(context=context))
+    request = HTTPRequest(endpoint + "/workspace", data=body, headers={
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + (transport_token or os.environ[TRANSPORT_KEY]),
+    })
+    with opener.open(request, timeout=120) as response:
+        result = json.loads(check_size(response.read(WORKSPACE_REPLY_BYTES + 1), WORKSPACE_REPLY_BYTES))
+    if not isinstance(result, dict) or not isinstance(result.get("files"), list):
+        raise ValueError("invalid workspace synchronization result")
     return result
 
 
@@ -582,6 +625,9 @@ class JobHandler(BaseHTTPRequestHandler):
         Побочные эффекты: Проверяет path/token/length, захватывает semaphore, читает body, запускает run_request, пишет ответ и освобождает slot.
         Безопасность: Bearer сравнивается compare_digest; body ограничен до чтения, concurrency fail-fast, журнал содержит только тип и безопасную Codex category."""
         acquired = False
+        if self.path == WORKSPACE_PATH:
+            self.workspace_sync()
+            return
         if self.path.startswith(JOB_PATH + "/"):
             self.control(cancel=True)
             return
@@ -610,6 +656,55 @@ class JobHandler(BaseHTTPRequestHandler):
             category = f" category={error.category}" if isinstance(error, CodexExecutionError) else ""
             print(f"codex_job_failed {type(error).__name__}{category}", flush=True)
             self.send_json(503, {"error": "worker error"})
+        finally:
+            if acquired:
+                self.server.job_slots.release()
+
+    def workspace_sync(self) -> None:
+        """Принять ограниченный пакет материалов в постоянную папку треда.
+
+        Доступ требует того же bearer, что запуск job. Пакеты используют
+        общий семафор worker и отдельную блокировку треда; произвольные пути
+        или команды не принимаются. Занятый тред возвращает 423, а не
+        подтверждение отмены задачи. Ошибки публикуются без тела запроса.
+        """
+        from .thread_workspace import ThreadScope, ThreadWorkspace
+
+        if not self.authorized():
+            return
+        acquired = False
+        try:
+            self.connection.settimeout(120)
+            size = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get("Transfer-Encoding") or not 0 < size <= MAX_INPUT_BYTES:
+                raise ValueError("invalid workspace content length")
+            if not self.server.job_slots.acquire(blocking=False):
+                self.send_json(429, {"error": "worker concurrency limit"})
+                return
+            acquired = True
+            data = self.rfile.read(size)
+            if len(data) != size:
+                raise ValueError("incomplete workspace body")
+            spec = json.loads(data)
+            if (not isinstance(spec, dict) or "thread" not in spec
+                    or not spec.keys() <= {"thread", "files", "transcript"}):
+                raise ValueError("invalid workspace envelope")
+            workspace = ThreadWorkspace(
+                Path(os.environ["STATE_DIRECTORY"]), ThreadScope.decode(spec["thread"]),
+            )
+            with workspace.locked():
+                if spec.keys() == {"thread"}:
+                    result = workspace.inventory()
+                else:
+                    result = workspace.sync(spec.get("files", []), spec.get("transcript"))
+            self.send_json(200, result)
+        except BlockingIOError:
+            self.send_json(423, {"error": "thread workspace busy"})
+        except (ValueError, TypeError, KeyError):
+            self.send_json(422, {"error": "invalid thread materials"})
+        except Exception as error:
+            print(f"workspace_sync_failed {type(error).__name__}", flush=True)
+            self.send_json(503, {"error": "workspace synchronization failed"})
         finally:
             if acquired:
                 self.server.job_slots.release()

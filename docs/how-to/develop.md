@@ -11,7 +11,8 @@ ShellCheck и shfmt. Shell-скрипты используют POSIX sh; доп�
 | `messenger-worksheets/messenger_codex/bridge.py` | Polling, треды, статусы, отправка ответов и файлов |
 | `messenger-worksheets/messenger_worksheets/cloud_gateway.py` | Передача запросов удалённому worker |
 | `messenger-worksheets/messenger_worksheets/chat_commands.py` | Команды управления тредом |
-| `messenger-worksheets/messenger_worksheets/thread_context.py` | Ограниченная история и копии файлов |
+| `messenger-worksheets/messenger_worksheets/thread_context.py` | Короткий кеш, полный архив и границы сброса |
+| `messenger-worksheets/messenger_worksheets/thread_workspace.py` | Постоянные рабочие папки, описи и синхронизация материалов |
 | `messenger-worksheets/messenger_worksheets/codex_rpc.py` | HTTPS RPC, отмена, кеш и идемпотентность |
 | `messenger-worksheets/messenger_worksheets/codex_worker.py` | Вызовы Responses API и Codex CLI |
 | `messenger-worksheets/messenger_worksheets/model_*.py` | Каталоги, карточки и представление моделей |

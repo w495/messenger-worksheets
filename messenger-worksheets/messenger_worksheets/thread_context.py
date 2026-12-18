@@ -1,7 +1,8 @@
-"""Ограниченная память одного чата с независимым контекстом каждого треда."""
+"""Полный архив тредов и ограниченная выборка для модельного промпта."""
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -12,7 +13,7 @@ from typing import Callable
 
 
 class ThreadContextStore:
-    """Хранить очищенные сообщения и собственные приватные копии вложений."""
+    """Хранить полный журнал, постоянные материалы и отдельный bounded-кэш."""
 
     TURN_BYTES = 16 * 1024
     MESSAGE_BYTES = 64 * 1024
@@ -22,6 +23,11 @@ class ThreadContextStore:
     GLOBAL_BYTES = 512 * 1024 * 1024
     THREADS = 128
     RECOVERY_ENTRIES = 16384
+    ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
+    GLOBAL_ARCHIVE_BYTES = 8 * 1024 * 1024 * 1024
+    ARCHIVE_TEXT_BYTES = 16 * 1024 * 1024
+    ARCHIVE_FILES = 16384
+    MATERIAL_ATTEMPTS = 3
     MANAGED_DIRECTORY = re.compile(r"thread-(0|[1-9][0-9]*)\Z", re.ASCII)
     MANAGED_FILE = re.compile(r"[0-9]+-[a-f0-9]{24}-[a-f0-9]{12}\Z", re.ASCII)
 
@@ -58,11 +64,260 @@ class ThreadContextStore:
                 thread INTEGER NOT NULL, stamp INTEGER NOT NULL, name TEXT NOT NULL,
                 original_name TEXT NOT NULL, size INTEGER NOT NULL, digest TEXT NOT NULL,
                 PRIMARY KEY(thread,name));
+            CREATE TABLE IF NOT EXISTS thread_archive_threads (
+                thread INTEGER PRIMARY KEY, initialized INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS thread_archive_messages (
+                thread INTEGER NOT NULL, stamp INTEGER NOT NULL, role TEXT NOT NULL,
+                text TEXT NOT NULL, byte_size INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(thread,stamp,role));
+            CREATE TABLE IF NOT EXISTS thread_archive_files (
+                thread INTEGER NOT NULL, stamp INTEGER NOT NULL, name TEXT NOT NULL,
+                original_name TEXT NOT NULL, size INTEGER NOT NULL, digest TEXT NOT NULL,
+                PRIMARY KEY(thread,name));
+            CREATE TABLE IF NOT EXISTS thread_archive_materials (
+                thread INTEGER NOT NULL, stamp INTEGER NOT NULL, metadata TEXT NOT NULL,
+                complete INTEGER NOT NULL, error TEXT NOT NULL, attempts INTEGER NOT NULL,
+                PRIMARY KEY(thread,stamp));
         ''')
         if "cutoff" not in {r[1] for r in db.execute("PRAGMA table_info(thread_context_threads)")}:
             db.execute("ALTER TABLE thread_context_threads ADD COLUMN cutoff INTEGER NOT NULL DEFAULT 0")
+        if "byte_size" not in {r[1] for r in db.execute("PRAGMA table_info(thread_archive_messages)")}:
+            db.execute("ALTER TABLE thread_archive_messages ADD COLUMN byte_size INTEGER NOT NULL DEFAULT 0")
+        for thread, stamp, role, text in db.execute("SELECT thread,stamp,role,text FROM thread_archive_messages WHERE byte_size=0").fetchall():
+            db.execute("UPDATE thread_archive_messages SET byte_size=? WHERE thread=? AND stamp=? AND role=?", (len(self._archive_line(stamp, role, text).encode("utf-8")), thread, stamp, role))
         self._recover_orphans()
         self._retention()
+
+    def archive_initialized(self, thread_id: int) -> bool:
+        """Проверить отдельный флаг загрузки полного архива после обновления.
+
+        Старый bounded-контекст мог уже иметь initialized=1, не сохранив
+        исходники. Поэтому его флаг не считается доказательством загрузки
+        архива. Reset-барьер не снимается и проверяется самим bootstrap.
+        """
+        row = self.db.execute("SELECT initialized FROM thread_archive_threads WHERE thread=?", (self._id(thread_id),)).fetchone()
+        return bool(row and row[0])
+
+    def mark_archive_initialized(self, thread_id: int) -> None:
+        """Отметить завершённое чтение всех страниц истории одного треда.
+
+        Ошибки отдельных загрузок хранятся отдельно и могут повторяться
+        ограниченное число раз без повторного обхода всей переписки.
+        Изменение фиксируется сразу в принадлежащем gateway соединении.
+        """
+        self.db.execute("INSERT INTO thread_archive_threads VALUES (?,1) ON CONFLICT(thread) DO UPDATE SET initialized=1", (self._id(thread_id),))
+        self.db.commit()
+
+    def materials_complete(self, thread_id: int, stamp: int) -> bool:
+        """Проверить, что все вложения конкретного сообщения уже скопированы.
+
+        Возвращает False для неизвестного сообщения или прежней ошибки.
+        Функция не доверяет локальным delivery-путям и не выполняет сеть.
+        """
+        row = self.db.execute("SELECT complete FROM thread_archive_materials WHERE thread=? AND stamp=?", (self._id(thread_id), self._id(stamp))).fetchone()
+        return bool(row and row[0])
+
+    def record_materials(self, thread_id: int, stamp: int, media: list[dict], error: str = "") -> None:
+        """Записать результат загрузки вложений и счётчик безопасных повторов.
+
+        ``media`` содержит только нормализованные метаданные сообщения,
+        без OAuth. ``error`` — короткий код, а не тело HTTP-ответа или текст
+        исключения. Успешная запись запрещает повторную загрузку этого хода.
+        """
+        self._id(thread_id)
+        self._id(stamp)
+        if stamp <= self.cutoff(thread_id):
+            return
+        if error and not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", error):
+            raise ValueError("Invalid material error code")
+        metadata = json.dumps(media, ensure_ascii=False)
+        if len(metadata.encode()) > 64 * 1024:
+            raise ValueError("Attachment metadata exceeds archive limit")
+        self.db.execute(
+            "INSERT INTO thread_archive_materials VALUES (?,?,?,?,?,1) ON CONFLICT(thread,stamp) DO UPDATE SET metadata=excluded.metadata,complete=excluded.complete,error=excluded.error,attempts=thread_archive_materials.attempts+1",
+            (thread_id, stamp, metadata, int(not error), error),
+        )
+        self.db.commit()
+
+    def pending_materials(self, thread_id: int, before: int, limit: int = 4) -> list[tuple[int, list[dict]]]:
+        """Вернуть ограниченную очередь прежних неудачных скачиваний треда.
+
+        Повторяется не больше четырёх сообщений за новый запрос и не больше
+        MATERIAL_ATTEMPTS попыток для одного сообщения. Остальные ошибки
+        остаются видимы в manifest и не вызывают бесконечный bootstrap.
+        """
+        self._id(thread_id)
+        self._id(before)
+        rows = self.db.execute(
+            "SELECT stamp,metadata FROM thread_archive_materials WHERE thread=? AND stamp<? AND stamp>? AND complete=0 AND attempts<? ORDER BY stamp LIMIT ?",
+            (thread_id, before, self.cutoff(thread_id), self.MATERIAL_ATTEMPTS, limit),
+        ).fetchall()
+        return [(stamp, json.loads(metadata)) for stamp, metadata in rows]
+
+    def _archive_directory(self, thread_id: int) -> Path:
+        """Открыть отдельный постоянный каталог архива без следования ссылкам.
+
+        Ограниченный кэш может удалять собственные thread-<ID>, но этот
+        каталог исключён из его retention и recovery. Права остаются 0700.
+        """
+        directory = self.root / "archive" / f"thread-{self._id(thread_id)}"
+        fd = self._ensure_directory(directory)
+        try:
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+        return directory
+
+    def _check_archive_capacity(self, thread_id: int, added: int) -> None:
+        """Отклонить переполнение архива, сохранив все уже записанные материалы.
+
+        Квота не приводит к удалению старых исходников. Проверяются размер
+        треда и суммарный размер файлов всех архивов этого gateway.
+        """
+        thread_size = self.db.execute("SELECT COALESCE(SUM(size),0) FROM thread_archive_files WHERE thread=?", (thread_id,)).fetchone()[0]
+        global_size = self.db.execute("SELECT COALESCE(SUM(size),0) FROM thread_archive_files").fetchone()[0]
+        global_text = self.db.execute("SELECT COALESCE(SUM(byte_size),0) FROM thread_archive_messages").fetchone()[0]
+        count = self.db.execute("SELECT COUNT(*) FROM thread_archive_files WHERE thread=?", (thread_id,)).fetchone()[0]
+        if thread_size + added > self.ARCHIVE_BYTES or global_size + global_text + added > self.GLOBAL_ARCHIVE_BYTES or count >= self.ARCHIVE_FILES:
+            raise ValueError("Thread material archive capacity exceeded")
+
+    @staticmethod
+    def _archive_line(stamp: int, role: str, text: str) -> str:
+        """Сериализовать одну полную запись одинаково для квоты и передачи.
+
+        Квота учитывает UTF-8 bytes JSONL вместе с экранированием, именами
+        полей и переводом строки, а не только исходный текст сообщения.
+        """
+        return json.dumps({"stamp": stamp, "role": role, "text": text}, ensure_ascii=False) + "\n"
+
+    def archive_files(self, thread_id: int, stamp: int, paths: tuple[Path, ...]) -> None:
+        """Сохранить неизменные обычные файлы в архив без тихого вытеснения.
+
+        Имена копий состоят из хеша содержимого и хеша исходного basename.
+        Повторная отправка тех же байтов под тем же именем не расходует квоту
+        второй раз. Чтение и запись используют NOFOLLOW, 0600, nlink=1,
+        сверку inode/размера/времён и fsync. Копии старше reset не принимаются.
+
+        При аварии до SQLite INSERT полностью записанная совпадающая копия
+        принимается только после повторной проверки хеша. Частичная или
+        изменённая копия вызывает явную ошибку, а не перезаписывается.
+        """
+        self._id(thread_id)
+        self._id(stamp)
+        if stamp <= self.cutoff(thread_id):
+            return
+        directory = self._archive_directory(thread_id)
+        directory_fd = self._open_directory(directory)
+        try:
+            for value in paths:
+                source = Path(value)
+                if ".." in source.parts:
+                    raise ValueError("Parent traversal is forbidden")
+                self._check_ancestors(source.absolute())
+                parent_fd = self._open_directory(source.absolute().parent)
+                try:
+                    source_fd = os.open(source.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+                finally:
+                    os.close(parent_fd)
+                destination_fd = None
+                created = False
+                name = ""
+                try:
+                    before = os.fstat(source_fd)
+                    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > self.ARCHIVE_BYTES:
+                        raise ValueError("Unsafe archived source file")
+                    size, digest = self._read_file(source_fd, self.ARCHIVE_BYTES)
+                    name = f"{digest[:24]}-{hashlib.sha256(source.name.encode()).hexdigest()[:12]}"
+                    existing = self.db.execute("SELECT size,digest FROM thread_archive_files WHERE thread=? AND name=?", (thread_id, name)).fetchone()
+                    if existing:
+                        if existing != (size, digest):
+                            raise ValueError("Archive file identity conflict")
+                        self.db.execute("UPDATE thread_archive_files SET stamp=MIN(stamp,?) WHERE thread=? AND name=?", (stamp, thread_id, name))
+                        continue
+                    self._check_archive_capacity(thread_id, size)
+                    try:
+                        destination_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory_fd)
+                        created = True
+                    except FileExistsError:
+                        orphan_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+                        try:
+                            info = os.fstat(orphan_fd)
+                            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or self._read_file(orphan_fd, size) != (size, digest):
+                                raise ValueError("Unfinished material archive copy")
+                        finally:
+                            os.close(orphan_fd)
+                    if created:
+                        os.lseek(source_fd, 0, os.SEEK_SET)
+                        copied, check = 0, hashlib.sha256()
+                        while True:
+                            chunk = os.read(source_fd, min(1024 * 1024, size - copied + 1))
+                            if not chunk:
+                                break
+                            copied += len(chunk)
+                            if copied > size:
+                                raise ValueError("Archived source grew while copying")
+                            check.update(chunk)
+                            view = memoryview(chunk)
+                            while view:
+                                view = view[os.write(destination_fd, view):]
+                        if copied != size or check.hexdigest() != digest:
+                            raise ValueError("Archived source changed while copying")
+                        os.fsync(destination_fd)
+                    after = os.fstat(source_fd)
+                    current = source.lstat()
+                    identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns, item.st_ctime_ns, item.st_nlink)
+                    if identity(before) != identity(after) or identity(after) != identity(current):
+                        raise ValueError("Archived source changed while copying")
+                    self.db.execute("INSERT INTO thread_archive_files VALUES (?,?,?,?,?,?)", (thread_id, stamp, name, source.name, size, digest))
+                    created = False
+                finally:
+                    os.close(source_fd)
+                    if destination_fd is not None:
+                        os.close(destination_fd)
+                    if created:
+                        os.unlink(name, dir_fd=directory_fd)
+        finally:
+            os.close(directory_fd)
+            self.db.commit()
+
+    def archive_snapshot(self, thread_id: int, before: int) -> dict:
+        """Вернуть полный очищенный JSONL и индекс всех материалов до текущего хода.
+
+        В отличие от bounded snapshot включает текущий stamp и не обрезает
+        журнал двадцатью записями. Полные исходные имена остаются данными;
+        содержимое файлов не исполняется. Каждая копия повторно проверяется
+        по размеру и SHA-256 через NOFOLLOW до передачи worker.
+        """
+        self._id(thread_id)
+        self._id(before)
+        cutoff = self.cutoff(thread_id)
+        rows = self.db.execute("SELECT stamp,role,text FROM thread_archive_messages WHERE thread=? AND stamp<=? AND stamp>? ORDER BY stamp,role DESC", (thread_id, before, cutoff)).fetchall()
+        transcript = "".join(self._archive_line(stamp, role, text) for stamp, role, text in rows)
+        files = []
+        for stamp, name, original, size, digest in self.db.execute("SELECT stamp,name,original_name,size,digest FROM thread_archive_files WHERE thread=? AND stamp<=? AND stamp>? ORDER BY stamp,name", (thread_id, before, cutoff)).fetchall():
+            path = self._archive_directory(thread_id) / name
+            directory_fd = self._open_directory(path.parent)
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size or self._read_file(fd, size) != (size, digest):
+                        raise ValueError("Archived material failed integrity check")
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(directory_fd)
+            files.append({"stamp": stamp, "name": name, "original_name": original, "size": size, "digest": digest, "path": str(path)})
+        return {"transcript": transcript, "files": files}
+
+    def material_errors(self, thread_id: int, before: int) -> list[dict]:
+        """Вернуть безопасные коды недоступных вложений, не скрывая потерю данных.
+
+        Исходные тела исключений и HTTP-ответов не сохраняются. Результат
+        содержит координаты сообщения и количество выполненных попыток.
+        """
+        rows = self.db.execute("SELECT stamp,error,attempts FROM thread_archive_materials WHERE thread=? AND stamp<=? AND stamp>? AND complete=0 ORDER BY stamp", (self._id(thread_id), self._id(before), self.cutoff(thread_id))).fetchall()
+        return [{"stamp": stamp, "code": error, "attempts": attempts} for stamp, error, attempts in rows]
 
     @staticmethod
     def _ensure_directory(path: Path) -> int:
@@ -252,6 +507,23 @@ class ThreadContextStore:
         if not self.db.execute("SELECT 1 FROM thread_context_resets WHERE thread=?", (thread_id,)).fetchone() and self.db.execute("SELECT COUNT(*) FROM thread_context_resets").fetchone()[0] >= 16384:
             raise ValueError("Reset barrier capacity exhausted")
         self.db.execute("INSERT INTO thread_context_resets VALUES (?,?) ON CONFLICT(thread) DO UPDATE SET cutoff=MAX(cutoff,excluded.cutoff)", (thread_id, before))
+        archived = self.db.execute("SELECT name FROM thread_archive_files WHERE thread=?", (thread_id,)).fetchall()
+        if archived:
+            archive_fd = self._open_directory(self._archive_directory(thread_id))
+            try:
+                for (name,) in archived:
+                    if not re.fullmatch(r"[a-f0-9]{24}-[a-f0-9]{12}", name):
+                        raise ValueError("Invalid archived filename")
+                    try:
+                        os.unlink(name, dir_fd=archive_fd)
+                    except FileNotFoundError:
+                        pass
+            finally:
+                os.close(archive_fd)
+        self.db.execute("DELETE FROM thread_archive_files WHERE thread=?", (thread_id,))
+        self.db.execute("DELETE FROM thread_archive_messages WHERE thread=?", (thread_id,))
+        self.db.execute("DELETE FROM thread_archive_materials WHERE thread=?", (thread_id,))
+        self.db.execute("INSERT INTO thread_archive_threads VALUES (?,1) ON CONFLICT(thread) DO UPDATE SET initialized=1", (thread_id,))
         for (name,) in self.db.execute("SELECT name FROM thread_context_files WHERE thread=?", (thread_id,)).fetchall():
             self._drop_file(thread_id, name)
         self.db.execute("DELETE FROM thread_context_messages WHERE thread=?", (thread_id,))
@@ -259,13 +531,15 @@ class ThreadContextStore:
         self._retention()
 
     def remember(self, thread_id: int, stamp: int, role: str, text: str, *, task: bool = False) -> None:
-        """Сохранить очищенный user либо текст assistant в пределах лимитов.
+        """Сохранить полный текст в архиве и ограниченную копию для промпта.
 
         Параметры: thread_id — тред; stamp — timestamp входящего сообщения;
         role — user/assistant; text — текст; task — явный признак файлового хода.
         Результат: None. Записи до reset-барьера и пустой после очистки текст
         пропускаются. User проходит sanitize_user до записи; assistant сохраняет
         HTML/код без фильтрации, но оба текста ограничиваются 16 KiB UTF-8.
+        Полный архив перед этим сохраняет исходный очищенный текст без
+        обрезки; его квота 16 MiB учитывает фактические bytes JSONL.
         Закрепляется root user (stamp == thread_id), сохраняются до 20 последних
         остальных сообщений в общем бюджете 64 KiB. Флаг task сохраняет ранний
         stamp до reset; потеря текста отмечается truncated. Применяется retention
@@ -284,6 +558,15 @@ class ThreadContextStore:
         if not text.strip():
             return
         self._touch(thread_id)
+        previous = self.db.execute("SELECT byte_size FROM thread_archive_messages WHERE thread=? AND stamp=? AND role=?", (thread_id, stamp, role)).fetchone()
+        archived_size = self.db.execute("SELECT COALESCE(SUM(byte_size),0) FROM thread_archive_messages WHERE thread=?", (thread_id,)).fetchone()[0]
+        byte_size = len(self._archive_line(stamp, role, text).encode("utf-8"))
+        added = byte_size - (previous[0] if previous else 0)
+        all_text = self.db.execute("SELECT COALESCE(SUM(byte_size),0) FROM thread_archive_messages").fetchone()[0]
+        all_files = self.db.execute("SELECT COALESCE(SUM(size),0) FROM thread_archive_files").fetchone()[0]
+        if archived_size + added > self.ARCHIVE_TEXT_BYTES or all_text + all_files + added > self.GLOBAL_ARCHIVE_BYTES:
+            raise ValueError("Thread transcript archive capacity exceeded")
+        self.db.execute("INSERT OR REPLACE INTO thread_archive_messages VALUES (?,?,?,?,?)", (thread_id, stamp, role, text, byte_size))
         clipped = self._clip(text, self.TURN_BYTES)
         self.db.execute("INSERT OR REPLACE INTO thread_context_messages VALUES (?,?,?,?,?)", (thread_id, stamp, role, clipped, int(task)))
         if task:
@@ -335,6 +618,8 @@ class ThreadContextStore:
         сохраняются исходное basename, размер и SHA-256. Стабильное безопасное
         имя зависит от stamp, содержимого и basename. Повтор известной записи
         не создаёт копию; source после успешной записи больше не нужен.
+        До bounded-копии файл сохраняется также в постоянном архиве;
+        вытеснение из кэша не удаляет эту архивную копию.
         Данные до reset пропускаются. Содержимое читается как bytes дважды для
         проверки hash, проверяются inode/размер/времена/nlink до и после копии,
         затем выполняется fsync. Код и форматы файлов не разбираются.
@@ -348,6 +633,7 @@ class ThreadContextStore:
         self._touch(thread_id)
         if stamp <= self.cutoff(thread_id):
             return
+        self.archive_files(thread_id, stamp, paths)
         directory = self._directory(thread_id)
         dir_fd = self._open_directory(directory)
         try:

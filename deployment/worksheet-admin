@@ -192,6 +192,9 @@ case "$1" in
   smoke-sandbox-task)
     smoke_worker --environment-file "${sandbox_env}" --task
     ;;
+  smoke-thread-workspace)
+    smoke_worker --environment-file "${sandbox_env}" --thread-workspace
+    ;;
   smoke-sandbox-link)
     smoke_worker --environment-file "${sandbox_env}" --external-link
     ;;
