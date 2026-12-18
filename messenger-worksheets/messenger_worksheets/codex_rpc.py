@@ -17,6 +17,7 @@ import subprocess
 from tempfile import NamedTemporaryFile
 import threading
 from urllib.parse import urlsplit
+from urllib.error import HTTPError
 from urllib.request import HTTPSHandler, Request as HTTPRequest, build_opener
 import uuid
 
@@ -27,6 +28,7 @@ from .worksheet import NoRedirect
 
 JOB_PATH = "/v1/codex-worksheet-jobs"
 WORKSPACE_PATH = JOB_PATH + "/workspace"
+EXECUTION_PROFILE_PATH = JOB_PATH + "/execution-profile"
 WORKSPACE_REPLY_BYTES = 8 * 1024 * 1024
 MAX_INPUT_BYTES = ((MAX_IMAGE_BYTES + MAX_HISTORY_BYTES + 2) // 3) * 4 + 512 * 1024
 MAX_OUTPUT_BYTES = ((MAX_RESULT_BYTES + 2) // 3) * 4 + 128 * 1024
@@ -145,12 +147,14 @@ def control_request(
     endpoint: str, suffix: str, *, method: str,
     transport_token: str | None = None, ca_file: str | None = None,
     max_bytes: int = 16 * 1024, timeout: int = 10,
+    body: dict | None = None,
 ) -> dict:
     """Выполнить короткий управляющий запрос к тому же проверенному HTTPS worker.
 
     Параметры: endpoint — настроенный JOB_PATH, suffix — внутренний маршрут,
     method — GET/POST; token/CA выбирают тот же профиль, что и submit. Возвращает
     JSON-объект не более max_bytes (по умолчанию 16 KiB, максимум 128 KiB).
+    Необязательный JSON body допускается только для POST и до 4096 байт.
     Timeout ограничен 1..30 секундами. ValueError, HTTP/TLS/JSON-ошибки передаются
     вызывающему. Redirect запрещён; credentials не попадают в URL или журнал.
     """
@@ -162,9 +166,13 @@ def control_request(
         raise ValueError("invalid worksheet worker address")
     context = ssl.create_default_context(cafile=ca_file or os.environ["WORKSHEET_CODEX_WORKER_CA"])
     opener = build_opener(NoRedirect(), HTTPSHandler(context=context))
+    if body is not None and (method != "POST" or not isinstance(body, dict)):
+        raise ValueError("invalid worker control body")
+    data = check_size(json.dumps(body, ensure_ascii=False).encode(), 4096) if body is not None else (b"" if method == "POST" else None)
     request = HTTPRequest(endpoint + suffix, method=method,
-                          data=b"" if method == "POST" else None, headers={
+                          data=data, headers={
         "Authorization": "Bearer " + (transport_token or os.environ[TRANSPORT_KEY]),
+        **({"Content-Type": "application/json"} if body is not None else {}),
     })
     with opener.open(request, timeout=timeout) as response:
         result = json.loads(check_size(response.read(max_bytes + 1), max_bytes))
@@ -276,13 +284,71 @@ def worker_capabilities(
     """
     result = control_request(endpoint, "/capabilities", method="GET",
                              transport_token=transport_token, ca_file=ca_file, timeout=timeout)
-    if (result.keys() != {"model", "reasoning_effort", "mode", "task_supported"}
+    return _validate_capabilities(result)
+
+
+def _validate_capabilities(result: object) -> dict:
+    """Проверить единый allowlist metadata обычного и привязанного к треду профиля.
+
+    Неверный тип, неизвестные поля, режим или чрезмерные строки отклоняются
+    без цитирования содержимого. Функция не читает конфигурацию и сеть.
+    """
+    if (not isinstance(result, dict) or result.keys() != {"model", "reasoning_effort", "mode", "task_supported"}
             or result["mode"] not in {"responses_direct", "openai", "direct_openai", "endpoint", "local_user", "sandbox_admin"}
             or type(result["task_supported"]) is not bool
             or any(value is not None and (not isinstance(value, str) or not value or len(value) > 100)
                    for value in (result["model"], result["reasoning_effort"]))):
         raise ValueError("invalid worker capabilities")
     return result
+
+
+def worker_execution_profile(
+    endpoint: str, scope: dict, *, transport_token: str | None = None,
+    ca_file: str | None = None, timeout: int = 3,
+) -> dict:
+    """Запросить модельный профиль и cwd только проверенного треда до запуска.
+
+    Использует тот же HTTPS, bearer, CA и запрет redirects, что управляющий
+    RPC. Scope не содержит произвольных путей. Ответ проверяется до показа
+    участникам; при старом worker с HTTP404 читается прежний capabilities,
+    а cwd остаётся неизвестным. Ошибки других категорий не маскируются.
+    Ни модель, ни синхронизация файлов при этом не запускаются.
+    """
+    from .response_profile import validate_workdir
+    from .thread_workspace import ThreadScope
+
+    thread = ThreadScope.decode(scope).encode()
+    try:
+        result = control_request(endpoint, "/execution-profile", method="POST", body={"thread": thread},
+                                 transport_token=transport_token, ca_file=ca_file, timeout=timeout)
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+        return {**worker_capabilities(endpoint, transport_token=transport_token, ca_file=ca_file, timeout=timeout), "workdir": None}
+    if not isinstance(result, dict) or result.keys() != {"model", "reasoning_effort", "mode", "task_supported", "workdir"}:
+        raise ValueError("invalid worker execution profile")
+    metadata = _validate_capabilities({key: value for key, value in result.items() if key != "workdir"})
+    workdir = validate_workdir(result["workdir"])
+    if metadata["mode"] == "responses_direct" and workdir is not None:
+        raise ValueError("API worker returned a local model workspace")
+    return {**metadata, "workdir": workdir}
+
+
+def effective_execution_profile(scope, state_dir: Path) -> dict:
+    """Вернуть профиль и запланированный cwd по той же формуле, что исполняющий код.
+
+    Не читает файлы и не создаёт папки. Для Responses API без инструментов
+    возвращает workdir=None: рабочий каталог сервисного процесса не является
+    рабочей папкой удалённой модели. Native cwd включает chat UUID, дату
+    корня и поколение reset; произвольный путь из запроса не принимается.
+    """
+    from .thread_workspace import ThreadScope, workspace_path
+
+    if not isinstance(scope, ThreadScope):
+        raise ValueError("invalid workspace scope")
+    metadata = effective_capabilities()
+    workdir = None if metadata["mode"] == "responses_direct" else str(workspace_path(state_dir, scope))
+    return {**metadata, "workdir": workdir}
 
 
 def effective_capabilities() -> dict:
@@ -627,6 +693,9 @@ class JobHandler(BaseHTTPRequestHandler):
         Побочные эффекты: Проверяет path/token/length, захватывает semaphore, читает body, запускает run_request, пишет ответ и освобождает slot.
         Безопасность: Bearer сравнивается compare_digest; body ограничен до чтения, concurrency fail-fast, журнал содержит только тип и безопасную Codex category."""
         acquired = False
+        if self.path == EXECUTION_PROFILE_PATH:
+            self.execution_profile()
+            return
         if self.path == WORKSPACE_PATH:
             self.workspace_sync()
             return
@@ -661,6 +730,36 @@ class JobHandler(BaseHTTPRequestHandler):
         finally:
             if acquired:
                 self.server.job_slots.release()
+
+    def execution_profile(self) -> None:
+        """Прочитать только профиль треда без создания папок и занятия model slot.
+
+        Требует bearer и ровно один JSON-объект thread до 4096 байт. Пути,
+        команды, файлы и prompt не принимаются. При ошибке публикуется только
+        фиксированная категория; сырой request и конфигурация не журналируются.
+        """
+        from .thread_workspace import ThreadScope
+
+        if not self.authorized():
+            return
+        try:
+            self.connection.settimeout(3)
+            size = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get("Transfer-Encoding") or not 0 < size <= 4096:
+                raise ValueError("invalid execution profile size")
+            data = self.rfile.read(size)
+            if len(data) != size:
+                raise ValueError("incomplete execution profile")
+            spec = json.loads(data)
+            if not isinstance(spec, dict) or spec.keys() != {"thread"}:
+                raise ValueError("invalid execution profile envelope")
+            result = effective_execution_profile(ThreadScope.decode(spec["thread"]), Path(os.environ["STATE_DIRECTORY"]))
+            self.send_json(200, result)
+        except (ValueError, TypeError, KeyError):
+            self.send_json(422, {"error": "invalid execution profile"})
+        except Exception as error:
+            print(f"execution_profile_failed {type(error).__name__}", flush=True)
+            self.send_json(503, {"error": "execution profile unavailable"})
 
     def workspace_sync(self) -> None:
         """Принять ограниченный пакет материалов в постоянную папку треда.

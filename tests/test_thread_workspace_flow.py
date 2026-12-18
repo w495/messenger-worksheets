@@ -143,7 +143,7 @@ class WorkerWorkspaceFlowTest(unittest.TestCase):
 
 class WorkspaceRpcFlowTest(unittest.TestCase):
     @contextmanager
-    def server(self, state):
+    def server(self, state, *, occupied=False):
         """Запустить локальный HTTP-handler с искусственным токеном и временным state.
 
         В тесте проверяется только HTTP-обработчик. Production оборачивает его
@@ -151,6 +151,9 @@ class WorkspaceRpcFlowTest(unittest.TestCase):
         """
         with patch.dict(os.environ, {codex_rpc.TRANSPORT_KEY: "test-only-token", "STATE_DIRECTORY": str(state)}):
             with codex_rpc.BoundedThreadingHTTPServer(("127.0.0.1", 0), codex_rpc.JobHandler, max_concurrent_jobs=4) as server:
+                if occupied:
+                    for _ in range(4):
+                        server.job_slots.acquire(blocking=False)
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:
@@ -159,18 +162,45 @@ class WorkspaceRpcFlowTest(unittest.TestCase):
                     server.shutdown()
                     thread.join(timeout=3)
 
-    def post(self, address, payload, authorized=True):
+    def post(self, address, payload, authorized=True, endpoint=codex_rpc.WORKSPACE_PATH):
         """Выполнить один loopback-запрос к тестовому endpoint без реальных секретов."""
         connection = HTTPConnection(*address, timeout=5)
         headers = {"Content-Type": "application/json"}
         if authorized:
             headers["Authorization"] = "Bearer test-only-token"
         try:
-            connection.request("POST", codex_rpc.WORKSPACE_PATH, json.dumps(payload).encode(), headers)
+            connection.request("POST", endpoint, json.dumps(payload).encode(), headers)
             response = connection.getresponse()
             return response.status, json.loads(response.read())
         finally:
             connection.close()
+
+    def test_execution_profile_requires_auth_and_never_uses_slot_or_files(self):
+        """Профиль доступен при всех занятых model slots, но только с bearer и строгим scope."""
+        from messenger_worksheets.thread_workspace import workspace_path
+
+        scope = ThreadScope(CHAT, ROOT_STAMP, ROOT_STAMP + 100)
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "WORKSHEET_CODEX_PROVIDER": "sandbox_admin", "WORKSHEET_CODEX_MODEL": "test-model",
+            "WORKSHEET_CODEX_REASONING_EFFORT": "high",
+        }):
+            state = Path(directory)
+            with self.server(state, occupied=True) as address:
+                endpoint = codex_rpc.EXECUTION_PROFILE_PATH
+                self.assertEqual(self.post(address, {"thread": scope.encode()}, authorized=False, endpoint=endpoint)[0], 401)
+                status, result = self.post(address, {"thread": scope.encode()}, endpoint=endpoint)
+                self.assertEqual(status, 200)
+                self.assertEqual(result["workdir"], str(workspace_path(state, scope)))
+                self.assertEqual(result["model"], "test-model")
+                for payload in ({"thread": {**scope.encode(), "path": "/etc"}},
+                                {"thread": scope.encode(), "path": "/etc"},
+                                {"thread": scope.encode(), "text": "x" * 5000}):
+                    self.assertEqual(self.post(address, payload, endpoint=endpoint)[0], 422)
+                self.assertEqual(list(state.iterdir()), [])
+                with patch.dict(os.environ, {"WORKSHEET_CODEX_PROVIDER": "responses_direct"}):
+                    status, result = self.post(address, {"thread": scope.encode()}, endpoint=endpoint)
+                    self.assertEqual((status, result["workdir"]), (200, None))
+                self.assertEqual(list(state.iterdir()), [])
 
     def test_sync_inventory_authentication_and_busy_thread(self):
         """Защитить новый endpoint bearer, строгой schema и блокировкой треда."""

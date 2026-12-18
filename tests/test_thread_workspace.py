@@ -73,6 +73,16 @@ class ThreadWorkspaceTest(unittest.TestCase):
         for path in (second.history / item["name"], second.input / "materials.json", second.input / "conversation.jsonl"):
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
+    def test_reported_path_equals_execution_root_without_creating_folders(self):
+        """Metadata и исполняющий workspace используют одну формулу до и после reset."""
+        for scope in (self.scope, workspace.ThreadScope(self.chat, self.stamp, self.stamp + 100)):
+            with self.subTest(reset=scope.reset_after):
+                expected = workspace.workspace_path(self.state, scope)
+                self.assertFalse(expected.exists())
+                actual = workspace.ThreadWorkspace(self.state, scope)
+                self.assertEqual(expected, actual.root)
+                self.assertTrue(actual.root.is_dir())
+
     def test_chats_roots_and_reset_generations_are_isolated(self):
         """Разделить совпадающие даты разных чатов и поколения после reset."""
         first = workspace.ThreadWorkspace(self.state, self.scope)

@@ -38,7 +38,8 @@ class CloudBridge(ChatCommandMixin, Bridge):
         """Создать журнал профилей по исходному сообщению, не меняя прежние receipts.
 
         В JSON сохраняются только проверенные model/effort/mode и тип
-        маршрута. Токены, пути, endpoint и prompt в эту таблицу не входят.
+        маршрута, а также подтверждённый cwd. Токены, endpoint, пути к
+        конфигурации и prompt в эту таблицу не входят.
         Таблица доступна только основному SQLite-потоку gateway.
         """
         if getattr(self, "_profile_schema_ready", False):
@@ -81,7 +82,16 @@ class CloudBridge(ChatCommandMixin, Bridge):
             options["mode"] = message["_request_mode"]
         try:
             route = self._job_route(selected_task)
-            metadata = self._worker_capabilities(route.pop("endpoint"), **route, timeout=3)
+            snapshot = message.get("_thread_context", {})
+            cutoff = snapshot.get("cutoff", 0)
+            if "cutoff" not in snapshot and self.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_context_resets'",
+            ).fetchone():
+                reset = self.db.execute("SELECT cutoff FROM thread_context_resets WHERE thread=?", (parent or stamp,)).fetchone()
+                cutoff = reset[0] if reset else 0
+            chat = getattr(self.messenger, "chat", CHAT)
+            scope = ThreadScope(chat, parent or stamp, cutoff).encode()
+            metadata = self._worker_capabilities(route.pop("endpoint"), **route, timeout=3, scope=scope)
         except Exception:
             metadata = {}
         profile = make_profile(selected_task, options, metadata)
@@ -125,9 +135,13 @@ class CloudBridge(ChatCommandMixin, Bridge):
     def _worker_capabilities(*args, **kwargs) -> dict:
         """Прочитать разрешённые metadata worker без обращения к модели.
 
-        Ответ содержит модель, reasoning и режим исполнения; значения env,
+        При заданном scope ответ содержит также cwd конкретного треда.
+        Без scope сохраняется прежний capabilities-контракт. Значения env,
         токены, пути к конфигурации и пользовательские промпты не публикуются.
         """
+        scope = kwargs.pop("scope", None)
+        if scope is not None:
+            return codex_rpc.worker_execution_profile(*args, scope=scope, **kwargs)
         return codex_rpc.worker_capabilities(*args, **kwargs)
 
     @staticmethod
@@ -346,6 +360,10 @@ class CloudBridge(ChatCommandMixin, Bridge):
             profile = json.loads(self.db.execute(
                 "SELECT profile_json FROM response_profiles WHERE parent=? AND incoming=?", (parent, stamp),
             ).fetchone()[0])
+            if "archive" not in message.get("_thread_context", {}) and "workdir" in profile:
+                # Legacy-запрос без scope использует временный/chat workspace,
+                # а не постоянную папку: неподтверждённый путь не показывается.
+                profile["workdir"] = None
             options = profile["options"]
             options = self._begin_job(parent, stamp, self._job_identifier(parent, stamp), task, options)
             # У старого UUID могли быть другие options. Именно закреплённые

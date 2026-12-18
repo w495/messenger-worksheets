@@ -19,11 +19,31 @@ os.environ.setdefault("WORKSHEET_MESSENGER_EMAIL", "user@example.test")
 
 from messenger_codex.bridge import Bridge
 from messenger_worksheets.cloud_gateway import CloudBridge
-from messenger_worksheets.response_profile import make_profile, profile_line, strip_profile
+from messenger_worksheets.response_profile import make_profile, profile_line, strip_profile, validate_workdir
 from messenger_worksheets.text_messages import utf16_length
+from messenger_worksheets.thread_workspace import ThreadScope, workspace_path
 
 
 class ProfileFormatTest(unittest.TestCase):
+    def test_workspace_is_bounded_canonical_and_safe_in_code_span(self):
+        """Путь отображается без обращения к диску и не может стать разметкой или командой."""
+        self.assertEqual(validate_workdir("/srv/worker/папка с пробелами"), "/srv/worker/папка с пробелами")
+        self.assertIsNone(validate_workdir(None))
+        for value in ("", "relative", "/tmp/../secret", "/tmp/./folder", "//tmp/folder", "/tmp//folder",
+                      "/tmp/`break`", "/tmp/a\nb", "/tmp/a\x00b", "/tmp/a\u202eb", "/" + "x" * 1024, 123):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                validate_workdir(value)
+
+    def test_old_profile_keeps_old_body_and_new_api_does_not_invent_cwd(self):
+        """Старые receipts не меняются; API без инструментов явно не имеет cwd модели."""
+        old = {"task": False, "backend": "api", "options": {"model": "old-model"}}
+        line = profile_line(old)
+        self.assertNotIn("Папка:", line)
+        self.assertEqual(strip_profile(line + "\n\nОтвет"), "Ответ")
+        current = make_profile(False, {}, {"mode": "responses_direct", "workdir": "/private/not-model-cwd"})
+        self.assertIn("Папка: не используется (API без инструментов)", profile_line(current))
+        self.assertNotIn("/private", profile_line(current))
+
     def test_only_safe_worker_fields_and_explicit_overrides_are_used(self):
         """Явный выбор приоритетен; credentials и неизвестные metadata не переносятся."""
         profile = make_profile(True, {"model": "selected", "reasoning_effort": "low", "mode": "review"}, {
@@ -83,11 +103,16 @@ class ProfileDeliveryTest(unittest.TestCase):
         """Восстановить процесс над той же БД, сохранив реальную доставку и профили."""
         bridge = CloudBridge(self.db, self.messenger, self.directory / "gateway")
         bridge._command_schema()
-        bridge._worker_capabilities = Mock(side_effect=lambda endpoint, **kwargs: {
-            "model": "native-model" if ":8445/" in endpoint else "api-model",
-            "reasoning_effort": "high" if ":8445/" in endpoint else "medium",
-            "mode": "sandbox_admin" if ":8445/" in endpoint else "responses_direct",
-        })
+        def metadata(endpoint, *, scope=None, **kwargs):
+            """Сообщить синтетический cwd по тем же scope, что получил бы worker."""
+            native = ":8445/" in endpoint
+            return {
+                "model": "native-model" if native else "api-model",
+                "reasoning_effort": "high" if native else "medium",
+                "mode": "sandbox_admin" if native else "responses_direct",
+                "workdir": str(workspace_path(Path("/srv/worker"), ThreadScope.decode(scope))) if native and scope else None,
+            }
+        bridge._worker_capabilities = Mock(side_effect=metadata)
         bridge.transfer = Mock(return_value={
             "text": "Ответ модели", "session": "11111111-1111-4111-8111-111111111111", "files": [],
         })
@@ -127,6 +152,7 @@ class ProfileDeliveryTest(unittest.TestCase):
                 self.assertIn("`selected-model`", line)
                 self.assertIn(f"`codex / {mode}`", line)
                 self.assertIn("`xhigh`", line)
+                self.assertIn("Папка: `/srv/worker/threads/", line)
                 self.assertEqual(self.bridge.transfer.call_args.args[2]["_model_options"]["model"], "selected-model")
 
     def test_changing_model_and_effort_during_call_does_not_change_profile(self):
@@ -240,6 +266,31 @@ class ProfileDeliveryTest(unittest.TestCase):
         self.respond()
         self.assertIn("old-model", self.messenger.send.call_args_list[0].args[1])
         self.assertEqual(self.bridge.transfer.call_args.args[2]["_model_options"], options)
+
+
+    def test_workspace_generation_after_reset_is_sent_before_first_status(self):
+        """Подпись использует cutoff reset, а не папку прежнего поколения треда."""
+        self.bridge._context_store().reset(100, 150)
+        self.db.commit()
+        self.bridge._prepare_response_profile(100, 200, {"text": "/task Проверка", "author_guid": "human"})
+        call = self.bridge._worker_capabilities.call_args
+        self.assertEqual(call.kwargs["scope"]["reset_after"], 150)
+        expected = str(workspace_path(Path("/srv/worker"), ThreadScope(self.messenger.chat, 100, 150)))
+        self.assertIn("Папка: `" + expected + "`", self.bridge._response_annotation(100, 200))
+
+    def test_native_long_answer_keeps_workspace_on_every_chunk(self):
+        """Длинная подпись cwd входит в бюджет каждого сообщения, включая emoji-ответ."""
+        workdir = "/srv/" + "d" * 900
+        self.bridge._worker_capabilities.side_effect = None
+        self.bridge._worker_capabilities.return_value = {
+            "model": "native-model", "reasoning_effort": "high", "mode": "sandbox_admin", "workdir": workdir,
+        }
+        self.bridge.transfer.return_value["text"] = "🐅" * 3000
+        self.respond("/task Проверка")
+        parts = [call.args[1] for call in self.messenger.send.call_args_list if call.args[1].startswith("Модель:")]
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all("Папка: `" + workdir + "`" in part and utf16_length(part) <= 4096 for part in parts))
+        self.assertEqual("".join(strip_profile(part) for part in parts), "🐅" * 3000)
 
 
 if __name__ == "__main__":

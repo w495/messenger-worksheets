@@ -227,6 +227,26 @@ def _transcript(value: str) -> bytes:
     return encoded
 
 
+def workspace_path(state_dir: Path, scope: ThreadScope) -> Path:
+    """Вычислить тот же абсолютный cwd для исполнения и его служебной подписи.
+
+    Путь состоит только из настроенного state_dir, UUID чата и проверенных
+    временных меток. После reset возвращает папку нового поколения. Ничего
+    не создаёт и не читает: наличие папки и отсутствие симлинков проверяет
+    ThreadWorkspace при фактической подготовке. Неверный scope или ``..``
+    вызывают ValueError; произвольный путь из сообщения не принимается.
+    """
+    if not isinstance(scope, ThreadScope):
+        raise ValueError("invalid workspace scope")
+    state = Path(state_dir).absolute()
+    if ".." in state.parts:
+        raise ValueError("workspace parent traversal is forbidden")
+    root = state / "threads" / scope.chat_id[4:] / timestamp_name(scope.root_ts)
+    if scope.reset_after:
+        root = root / "resets" / timestamp_name(scope.reset_after)
+    return root
+
+
 class ThreadWorkspace:
     """Хранить рабочие файлы треда между ходами, без автоматического удаления."""
 
@@ -243,9 +263,7 @@ class ThreadWorkspace:
         self.scope = scope
         if ".." in self.state_dir.parts:
             raise ValueError("workspace parent traversal is forbidden")
-        root = self.state_dir / "threads" / scope.chat_id[4:] / timestamp_name(scope.root_ts)
-        if scope.reset_after:
-            root = root / "resets" / timestamp_name(scope.reset_after)
+        root = workspace_path(self.state_dir, scope)
         self.root = root
         self.input = root / "input"
         self.history = self.input / "history"
