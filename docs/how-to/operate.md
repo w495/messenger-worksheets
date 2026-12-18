@@ -12,35 +12,34 @@ admin=/usr/local/sbin/worksheet-admin
 
 ## Обновить код
 
-Дождитесь завершения задач в обоих чатах. Затем остановите шлюзы,
+Дождитесь завершения задач в настроенных чатах. Затем остановите шлюзы,
 обновите исходники и установите их:
 
 ```sh
-sudo -n "$admin" stop-gateway-api
-sudo -n "$admin" stop-gateway-sandbox
+sudo -n "$admin" stop-instances
 git pull --ff-only
 sudo sh deployment/install_admin_helper.sh
-sudo -n "$admin" restart-worker-api
-sudo -n "$admin" restart-worker-sandbox
 ```
 
-Перед возвратом чатов проверьте worker и соединение с Мессенджером:
+Перед возвратом чатов проверьте соединение с Мессенджером и перезапустите
+нужные службы по реестру:
 
 ```sh
-sudo -n "$admin" check-messenger-api-cleanroom
-sudo -n "$admin" check-messenger-local-cleanroom
-sudo -n "$admin" smoke-api
-sudo -n "$admin" smoke-sandbox-task
-sudo -n "$admin" start-gateway-api
-sudo -n "$admin" start-gateway-sandbox
+sudo -n "$admin" check-instances
+sudo -n "$admin" restart-instances
 sudo -n "$admin" status
 ```
+
+`restart-instances` останавливает приём сообщений, перезапускает worker,
+необходимые выбранным режимам, и запускает шлюзы экземпляров.
 
 Проверьте доставку файла в каждом чате по
 [упражнению первого задания](../tutorials/first-task.md).
 
 Для обновления используется `install_admin_helper.sh`. Первый
 установщик `install.sh` заново запрашивает и записывает секреты.
+Существующие модель, уровень размышлений и токены worker при обновлении
+сохраняются; значения по умолчанию заполняют только отсутствующие поля.
 SQLite-файлы состояния сохраняйте при обновлении и откате: их удаление
 может вызвать повторную обработку сообщений.
 
@@ -56,12 +55,51 @@ SQLite-файлы состояния сохраняйте при обновле�
 Индикатор приёма сообщения появляется до этой работы. Время подготовки
 зависит от истории и размера материалов.
 
+## Изменить состав экземпляров
+
+Дождитесь завершения задач и остановите приём сообщений:
+
+```sh
+sudo -n "$admin" stop-instances
+```
+
+В редакторе измените `deployment/instances.local.json`: добавьте или
+удалите запись, укажите её чат и режим `api` или `codex`. Сохраняйте
+имена действующих экземпляров: от имени зависит каталог состояния
+шлюза. Для нового чата выберите отдельное имя и приглашение.
+Все ссылки должны разрешаться в разные chat ID.
+
+Если впервые добавляете режим `api`, подготовьте OpenAI API key через
+установщик режима `api`, как описано в
+[установке](install.md#установите-приложение). Режиму `codex` он не нужен.
+
+Примените конфигурацию и запустите экземпляры:
+
+```sh
+sudo sh deployment/install_admin_helper.sh
+sudo -n "$admin" check-instances
+sudo -n "$admin" start-instances
+sudo -n "$admin" enable-instances
+sudo -n "$admin" status
+```
+
+Удалённые из конфигурации экземпляры отключаются, их данные сохраняются.
+Смена режима при том же имени не переносит SQLite. Прежняя конфигурация
+с `api` и `local_user` без `mode` сохраняет действующие имена `api`
+и `sandbox-admin`; переносить их каталоги состояния не требуется.
+
 ## Проверить работу без отправки в чат
 
 ```sh
-sudo -n "$admin" check-messenger-api-cleanroom
-sudo -n "$admin" check-messenger-local-cleanroom
-sudo -n "$admin" smoke-api
+sudo -n "$admin" check-instances
+```
+
+Операция проверяет аккаунт и доступ к чатам чтением по реестру.
+Она не вызывает модель и не подтверждает доставку сообщений.
+
+Проверьте задачи, каталоги моделей и постоянную рабочую папку:
+
+```sh
 sudo -n "$admin" smoke-sandbox-task
 sudo -n "$admin" smoke-sandbox-link
 sudo -n "$admin" smoke-models
@@ -69,12 +107,22 @@ sudo -n "$admin" smoke-controls
 sudo -n "$admin" smoke-thread-workspace
 ```
 
-Первые две команды проверяют аккаунт и доступ к чату чтением.
-`smoke-models` читает каталоги моделей обоих маршрутов без генерации
+Проверки выбирают подходящий маршрут по реестру, поэтому работают
+и для одного экземпляра `main` в режиме `codex`. Задачи проверяются
+через первый доступный Codex-маршрут, в том числе маршрут задач режима
+`api`. `smoke-models` читает каталоги моделей без генерации
 ответа. Остальные проверки вызывают модель и расходуют её квоту.
 `smoke-controls` проверяет чтение синтетического файла в `/plan`
 и `/review`, а затем запускает и отменяет отдельную тестовую задачу.
 Сообщения в Мессенджер эти проверки не отправляют.
+
+Если настроен режим `api`, отдельно проверьте обычный API-ответ:
+
+```sh
+sudo -n "$admin" smoke-api
+```
+
+Эта операция выбирает первый экземпляр с режимом `api` и вызывает модель.
 
 `smoke-thread-workspace` выполняет два запроса модели в отдельном
 синтетическом треде. Первый читает `source.txt`, сохраняет промежуточный
@@ -98,7 +146,7 @@ sudo -n "$admin" smoke-thread-workspace
 ## Проверить материалы треда
 
 Если ответ не учитывает старый файл, сначала проверьте, что продолжение
-отправлено в тот же тред и после исходника не было `/reset`. В API-чате
+отправлено в тот же тред и после исходника не было `/reset`. В режиме `api`
 явно используйте `/task`, когда нужно обратиться к полному архиву.
 Обычный API-ответ не имеет файловых инструментов.
 
@@ -130,11 +178,20 @@ sudo -n "$admin" smoke-thread-workspace
 
 ```sh
 sudo -n "$admin" status
-sudo -n "$admin" logs-gateway-api
-sudo -n "$admin" logs-gateway-sandbox
-sudo -n "$admin" logs-worker-api
 sudo -n "$admin" logs-worker-sandbox
 ```
+
+Журнал отдельного экземпляра доступен через systemd. Например, для
+`main`:
+
+```sh
+gateway=worksheet-gateway-main.service
+sudo journalctl -u "$gateway" -n 100 --no-pager
+```
+
+Замените `main` на имя из конфигурации. Для режима `api` также смотрите
+`logs-worker-api`. Прежние `logs-gateway-api` и `logs-gateway-sandbox`
+остаются доступны для экземпляров с совместимыми именами.
 
 При HTTP 503 смотрите журнал соответствующего worker. При проблемах
 с OpenAI API или Codex CLI выполните:
@@ -173,10 +230,14 @@ sudo -n "$admin" check-tls-isolation
 Сначала остановите приём сообщений, затем worker:
 
 ```sh
-sudo -n "$admin" stop-gateway-api
-sudo -n "$admin" stop-gateway-sandbox
-sudo -n "$admin" stop-worker-api
+sudo -n "$admin" stop-instances
 sudo -n "$admin" stop-worker-sandbox
+```
+
+Если использовался режим `api`, остановите также его worker:
+
+```sh
+sudo -n "$admin" stop-worker-api
 ```
 
 Состояние и секреты сохранятся. После следующего запуска шлюзы

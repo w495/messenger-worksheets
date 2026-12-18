@@ -60,6 +60,11 @@ install -m 0644 -o root -g root \
   "${package}/messenger_user_client/__init__.py" \
   "${package}/messenger_user_client/client.py" \
   "${app}/messenger_user_client/"
+# Provisioning использует ту же проверенную модель экземпляров,
+# которую затем читает административный менеджер.
+install -m 0644 -o root -g root \
+  "${package}/messenger_worksheets/instance_config.py" \
+  "${app}/messenger_worksheets/instance_config.py"
 install -m 0644 -o root -g root \
   "${package}/requirements.txt" "${package}/requirements.lock" "${app}/"
 "${base}/venv/bin/python" -m pip install \
@@ -69,22 +74,12 @@ PYTHONPATH=${app} "${base}/venv/bin/python" \
   "${deployment_dir}/provision_instances.py" \
   --config "${instance_config}"
 
-# Проверка unit-файлов предшествует их установке. Список фиксирован,
-# поэтому инсталлятор не принимает произвольные системные службы.
-systemd-analyze verify \
-  "${deployment_dir}/worksheet-worker.service" \
-  "${deployment_dir}/worksheet-worker-local-user.service" \
-  "${deployment_dir}/worksheet-worker-sandbox-admin.service" \
-  "${deployment_dir}/worksheet-gateway-api.service" \
-  "${deployment_dir}/worksheet-gateway-local-user.service" \
-  "${deployment_dir}/worksheet-gateway-sandbox-admin.service" \
-  "${deployment_dir}/worksheet-gateway-bot.service"
-
 # Обновляются только перечисленные модули; их владельцем остаётся
 # root. Старый общий gateway отключается, чтобы два процесса
 # не читали и не обрабатывали одни и те же сообщения чата.
 for module in bot_api bot_gateway codex_rpc codex_worker model_http \
   model_cards model_catalog model_presentation text_messages \
+  instance_config \
   personal_messenger worksheet thread_context thread_workspace \
   chat_commands \
   request_options process_supervisor cloud_gateway; do
@@ -95,9 +90,10 @@ done
 install -m 0644 -o root -g root \
   "${package}/messenger_codex/bridge.py" \
   "${app}/messenger_codex/bridge.py"
+# Units именованных экземпляров уже созданы provisioning-кодом.
+# Статичные старые api/sandbox units не должны их перезаписывать.
 for service in worksheet-worker worksheet-worker-local-user \
-  worksheet-worker-sandbox-admin worksheet-gateway-api \
-  worksheet-gateway-local-user worksheet-gateway-sandbox-admin \
+  worksheet-worker-sandbox-admin worksheet-gateway-local-user \
   worksheet-gateway-bot worksheet-gateway; do
   install -m 0644 -o root -g root \
     "${deployment_dir}/${service}.service" \
@@ -111,10 +107,14 @@ systemctl disable --now worksheet-gateway.service
 install -d -m 0755 -o root -g root "${base}/admin"
 for script in check_bot check_messenger diagnose_openai \
   diagnose_sandbox doctor_openai login_codex smoke_test_worker \
-  smoke_test_commands; do
+  smoke_test_commands manage_instances; do
   install -m 0755 -o root -g root "${deployment_dir}/${script}.py" \
     "${base}/admin/${script}.py"
 done
+# Проверяются установленные units текущих экземпляров и workers.
+# Службы запускаются отдельной явной командой после проверки identity.
+PYTHONPATH=${app} "${base}/venv/bin/python" \
+  "${base}/admin/manage_instances.py" verify
 if [ -f "${repo_root}/assets/bot-avatar.png" ]; then
   install -d -m 0755 -o root -g root "${base}/assets"
   install -m 0644 -o root -g root "${repo_root}/assets/bot-avatar.png" \
@@ -142,7 +142,9 @@ trap 'exit 143' TERM
 sudoers_tmp=$(mktemp)
 sudoers_prefix='w495 ALL=(root) NOPASSWD:'
 sudoers_command=/usr/local/sbin/worksheet-admin
-for operation in status check-messenger-api check-messenger-local \
+for operation in status start-instances stop-instances \
+  restart-instances check-instances \
+  check-messenger-api check-messenger-local \
   check-bot check-messenger-api-cleanroom \
   check-messenger-local-cleanroom check-tls-isolation \
   diagnose-openai diagnose-sandbox doctor-openai login-codex \

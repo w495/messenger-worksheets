@@ -64,7 +64,7 @@ class CommandSmokeSafetyTest(unittest.TestCase):
         with patch.object(sys, "argv", ["smoke_test_commands.py"]), \
                 patch.dict(os.environ, {"WORKSHEET_CODEX_WORKER_URL": "https://example.test"}), \
                 patch.object(module, "catalog_smoke", return_value=[]), \
-                patch.object(module, "load_rpc_environment"), \
+                patch.object(module, "select_rpc_environment"), \
                 patch.object(module, "worker_capabilities", return_value={"task_supported": True}), \
                 patch.object(module, "submit", side_effect=submit), \
                 patch.object(module, "job_control", side_effect=control), redirect_stdout(output), \

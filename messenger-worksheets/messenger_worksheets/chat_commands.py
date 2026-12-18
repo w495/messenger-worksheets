@@ -647,6 +647,10 @@ class ChatCommandMixin:
             "/review <запрос> — проверить код или материалы без исправлений.",
             "",
         ]
+        instance = os.environ.get("WORKSHEET_INSTANCE_NAME", "")
+        mode = os.environ.get("WORKSHEET_INSTANCE_MODE", "")
+        if re.fullmatch(r"[a-z][a-z0-9-]{0,31}", instance) and mode in {"api", "codex"}:
+            lines[:0] = [f"Экземпляр: {instance}. Режим: {mode}.", ""]
         lines.append(self._model_settings_text(thread))
         return "\n".join(lines)
 

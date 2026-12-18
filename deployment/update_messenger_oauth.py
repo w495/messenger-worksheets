@@ -93,6 +93,10 @@ def main() -> None:
     parser.add_argument("--config", type=Path, required=True)
     args = parser.parse_args()
     config = json.loads(args.config.read_text(encoding="utf-8"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "messenger-worksheets"))
+    from messenger_worksheets.instance_config import parse_instances
+
+    instances = parse_instances(config)
     expected_email = config.get("expected_email")
     backend = config.get("messenger_backend", "cleanroom")
     if not isinstance(expected_email, str):
@@ -103,7 +107,6 @@ def main() -> None:
     if not token or any(char.isspace() for char in token):
         raise ValueError("OAuth is empty or contains whitespace")
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "messenger-worksheets"))
     from messenger_user_client import MessengerUserClient
     client_options = {
         "account": "personal", "expected_email": expected_email,
@@ -112,7 +115,8 @@ def main() -> None:
 
     client = MessengerUserClient(token, **client_options)
     client.identity()
-    for path in TARGETS:
+    targets = dict.fromkeys((*TARGETS, *(ETC / spec.env_name for spec in instances)))
+    for path in targets:
         if not path.exists():
             continue
         values = read_env(path)

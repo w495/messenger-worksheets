@@ -6,6 +6,32 @@
 # конфигурация и ключи должны появиться до запуска сервисов.
 set -eu
 umask 077
+
+# Режим задаёт начальные credentials, а не количество чатов.
+# Codex использует свою авторизацию; API key нужен только режиму api.
+install_mode=codex
+case $# in
+  0) ;;
+  2)
+    if [ "$1" != --mode ]; then
+      printf '%s\n' 'Использование: install.sh [--mode api|codex]' >&2
+      exit 64
+    fi
+    install_mode=$2
+    ;;
+  *)
+    printf '%s\n' 'Использование: install.sh [--mode api|codex]' >&2
+    exit 64
+    ;;
+esac
+case ${install_mode} in
+  api | codex) ;;
+  *)
+    printf '%s\n' 'Режим должен быть api или codex.' >&2
+    exit 64
+    ;;
+esac
+
 operator_uid=$(id -u)
 if [ "${operator_uid}" -ne 0 ]; then
   printf '%s\n' 'Запустите установщик через sudo.' >&2
@@ -143,15 +169,18 @@ worker_tmp=${secret_directory}/worker.env
 gateway_tmp=${secret_directory}/gateway.env
 read_secret 'Личный OAuth Яндекс Мессенджера'
 messenger_oauth=${secret_value}
-read_secret 'Ключ OpenAI API'
-openai_key=${secret_value}
+openai_key=
+if [ "${install_mode}" = api ]; then
+  read_secret 'Ключ OpenAI API'
+  openai_key=${secret_value}
+fi
 unset secret_value
 transport_token=$(openssl rand -hex 32)
 
 # Shell-builtin printf записывает секреты без внешнего процесса и argv.
 # Готовые env-файлы устанавливаются root:root с правами 0600.
 {
-  printf 'WORKSHEET_CODEX_PROVIDER=openai\n'
+  printf 'WORKSHEET_CODEX_PROVIDER=responses_direct\n'
   printf 'WORKSHEET_CODEX_MODEL=gpt-5.3-codex\n'
   printf 'WORKSHEET_CODEX_REASONING_EFFORT=high\n'
   printf 'WORKSHEET_CODEX_TASK_TIMEOUT=1800\n'
@@ -178,8 +207,13 @@ transport_token=$(openssl rand -hex 32)
   printf 'WORKSHEET_CODEX_TRANSPORT_TOKEN=%s\n' "${transport_token}"
 } > "${gateway_tmp}"
 chmod 0600 "${worker_tmp}" "${gateway_tmp}"
-install -m 0600 -o root -g root "${worker_tmp}" \
-  "${config_target}/worker.env"
+# При установке Codex не затираем существующий API key и профиль.
+# Bootstrap gateway нужен provisioning только как источник OAuth.
+if [ "${install_mode}" = api ] ||
+  [ ! -f "${config_target}/worker.env" ]; then
+  install -m 0600 -o root -g root "${worker_tmp}" \
+    "${config_target}/worker.env"
+fi
 install -m 0600 -o root -g root "${gateway_tmp}" \
   "${config_target}/gateway.env"
 unset messenger_oauth openai_key transport_token

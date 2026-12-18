@@ -17,15 +17,26 @@ from messenger_worksheets.codex_rpc import submit, workspace_request
 from messenger_worksheets.thread_workspace import ThreadScope
 from messenger_worksheets.worksheet import NoRedirect
 
+if __package__:
+    from .manage_instances import read_registry
+else:
+    from manage_instances import read_registry
+
 
 REQUIRED = {
     "WORKSHEET_CODEX_TRANSPORT_TOKEN",
     "WORKSHEET_CODEX_WORKER_CA",
     "WORKSHEET_CODEX_WORKER_URL",
 }
+ETC = Path("/etc/messenger-worksheets")
+TASK_RPC_FIELDS = {
+    "WORKSHEET_CODEX_TRANSPORT_TOKEN": "WORKSHEET_TASK_WORKER_TRANSPORT_TOKEN",
+    "WORKSHEET_CODEX_WORKER_CA": "WORKSHEET_TASK_WORKER_CA",
+    "WORKSHEET_CODEX_WORKER_URL": "WORKSHEET_TASK_WORKER_URL",
+}
 
 
-def load_rpc_environment(env_file: Path) -> None:
+def load_rpc_environment(env_file: Path, *, task_route: bool = False) -> None:
     """Загрузить allowlisted RPC URL, CA и token из gateway env.
 
     Параметры:
@@ -40,17 +51,56 @@ def load_rpc_environment(env_file: Path) -> None:
     Инварианты безопасности:
         Файл не исполняется; остальные поля и секреты игнорируются.
     """
-    found: set[str] = set()
+    found = {}
     for line in env_file.read_text(encoding="utf-8").splitlines():
         if not line or line.startswith("#"):
             continue
         key, separator, value = line.partition("=")
-        if separator and key in REQUIRED:
-            os.environ[key] = value
-            found.add(key)
-    missing = REQUIRED - found
-    if missing:
+        if separator and key in REQUIRED | set(TASK_RPC_FIELDS.values()):
+            found[key] = value
+    alternative = set(TASK_RPC_FIELDS.values())
+    if task_route and alternative & found.keys():
+        if not alternative <= found.keys():
+            raise RuntimeError("gateway task environment is incomplete")
+        found = {primary: found[secondary] for primary, secondary in TASK_RPC_FIELDS.items()}
+    if not REQUIRED <= found.keys():
         raise RuntimeError("gateway environment is incomplete")
+    for key in REQUIRED:
+        os.environ[key] = found[key]
+
+
+def configured_instances() -> list[tuple[str, Path, str]]:
+    """Найти RPC-профили по проверенному реестру, без чтения секретных значений.
+
+    Возвращает имя, производный путь env и режим каждого экземпляра. Пока
+    реестр ещё не установлен, поддерживает прежние фиксированные профили.
+    Повреждённый существующий реестр не подменяется legacy-настройками.
+    """
+    registry = ETC / "instances.json"
+    if registry.exists() or registry.is_symlink():
+        return [(row["name"], ETC / f"gateway-{row['name']}.env", row["mode"])
+                for row in read_registry(registry)["instances"]]
+    return [("api", ETC / "gateway-api.env", "api"),
+            ("sandbox-admin", ETC / "gateway-sandbox-admin.env", "codex")]
+
+
+def select_rpc_environment(mode: str) -> None:
+    """Выбрать фактический API либо Codex-маршрут настроенных экземпляров.
+
+    Для Codex подходит отдельный экземпляр ``codex`` либо маршрут задач
+    экземпляра ``api``. Отсутствие API-экземпляра даёт явную ошибку вместо
+    переключения на другой способ авторизации. Секреты остаются в env.
+    """
+    if mode not in {"api", "codex"}:
+        raise ValueError("invalid smoke route")
+    instances = configured_instances()
+    preferred = [row for row in instances if row[2] == mode]
+    if mode == "codex" and not preferred:
+        preferred = instances
+    if not preferred:
+        raise RuntimeError("requested instance mode is not configured")
+    _, path, _ = preferred[0]
+    load_rpc_environment(path, task_route=mode == "codex")
 
 
 def smoke_thread_workspace() -> None:
@@ -111,13 +161,18 @@ def main() -> None:
         Transport token читает библиотека из environment; он не выводится.
     """
     parser = argparse.ArgumentParser()
-    parser.add_argument("--environment-file", type=Path, required=True)
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--environment-file", type=Path)
+    profiles.add_argument("--instance-mode", choices=("api", "codex"))
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--task", action="store_true")
     modes.add_argument("--external-link", action="store_true")
     modes.add_argument("--thread-workspace", action="store_true")
     args = parser.parse_args()
-    load_rpc_environment(args.environment_file)
+    if args.environment_file is not None:
+        load_rpc_environment(args.environment_file)
+    else:
+        select_rpc_environment(args.instance_mode or ("codex" if args.task or args.external_link or args.thread_workspace else "api"))
     if args.thread_workspace:
         smoke_thread_workspace()
         return

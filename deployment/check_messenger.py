@@ -13,7 +13,7 @@ REQUIRED = {
     "WORKSHEET_MESSENGER_EMAIL",
     "WORKSHEET_MESSENGER_TOKEN",
 }
-OPTIONAL = {"WORKSHEET_MESSENGER_BACKEND"}
+OPTIONAL = {"WORKSHEET_MESSENGER_BACKEND", "WORKSHEET_INSTANCE_NAME", "WORKSHEET_INSTANCE_MODE"}
 
 
 def load_gateway_environment(env_file: Path) -> None:
@@ -64,8 +64,14 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--environment-file", type=Path, required=True)
     parser.add_argument("--backend", choices=("cleanroom",))
+    parser.add_argument("--expected-chat-id")
+    parser.add_argument("--expected-instance-mode", choices=("api", "codex"))
     args = parser.parse_args()
     load_gateway_environment(args.environment_file)
+    if args.expected_chat_id is not None and os.environ["WORKSHEET_MESSENGER_CHAT_ID"] != args.expected_chat_id:
+        raise ValueError("gateway chat does not match instance registry")
+    if args.expected_instance_mode is not None and os.environ.get("WORKSHEET_INSTANCE_MODE") != args.expected_instance_mode:
+        raise ValueError("gateway mode does not match instance registry")
     if args.backend is not None:
         os.environ["WORKSHEET_MESSENGER_BACKEND"] = args.backend
     backend = os.environ.get("WORKSHEET_MESSENGER_BACKEND", "cleanroom")

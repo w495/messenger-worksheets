@@ -14,7 +14,10 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit, urlunsplit
 import uuid
 
-from smoke_test_worker import load_rpc_environment
+if __package__:
+    from .smoke_test_worker import configured_instances, load_rpc_environment, select_rpc_environment
+else:
+    from smoke_test_worker import configured_instances, load_rpc_environment, select_rpc_environment
 from messenger_worksheets.codex_rpc import job_control, submit, worker_capabilities, worker_models
 
 
@@ -101,9 +104,11 @@ def catalog_smoke() -> list[str]:
     sandbox-route для дальнейших tool/cancel smoke-запросов.
     """
     failed = []
-    for name, filename in (("api", "gateway-api.env"), ("task", "gateway-sandbox-admin.env")):
+    routes = [(name, path, False) for name, path, _ in configured_instances()]
+    routes += [(name + "/task", path, True) for name, path, mode in configured_instances() if mode == "api"]
+    for name, path, task_route in routes:
         try:
-            load_rpc_environment(Path("/etc/messenger-worksheets") / filename)
+            load_rpc_environment(path, task_route=task_route)
             catalog = worker_models(os.environ["WORKSHEET_CODEX_WORKER_URL"])
             if not catalog["available"] or not catalog["models"]:
                 raise RuntimeError("model catalogue unavailable")
@@ -131,7 +136,7 @@ def main() -> None:
         if failed:
             raise RuntimeError("model catalog smoke failed")
         return
-    load_rpc_environment(Path("/etc/messenger-worksheets/gateway-sandbox-admin.env"))
+    select_rpc_environment("codex")
     endpoint = os.environ["WORKSHEET_CODEX_WORKER_URL"]
     metadata = worker_capabilities(endpoint)
     if not metadata["task_supported"]:

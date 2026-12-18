@@ -3,11 +3,9 @@
   "messenger_backend": "cleanroom",
   "token_file": "/absolute/private/path/to/messenger-token",
   "instances": {
-    "api": {
-      "invite": "https://messenger.360.yandex.ru/#/join/API-INVITE"
-    },
-    "local_user": {
-      "invite": "https://messenger.360.yandex.ru/#/join/LOCAL-INVITE"
+    "main": {
+      "mode": "codex",
+      "invite": "https://messenger.360.yandex.ru/#/join/CHAT-INVITE"
     }
   }
 }

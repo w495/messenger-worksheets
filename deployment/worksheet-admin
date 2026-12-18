@@ -89,9 +89,42 @@ smoke_worker() {
     "${admin}/smoke_test_worker.py" "$@"
 }
 
+# Менеджер читает только root-owned реестр. Имя произвольной службы
+# или путь из аргументов пользователя сюда не передаются.
+instance_manager() {
+  PYTHONPATH=${app} exec "${python}" \
+    "${admin}/manage_instances.py" "$1"
+}
+
+# Прежние команды переключения рассчитаны на фиксированную пару.
+# После переименования они не должны возвращать старый polling-процесс.
+case "$1" in
+  start-gateway-api | stop-gateway-api | start-gateway-local | \
+    stop-gateway-local | start-gateway-sandbox | \
+    stop-gateway-sandbox | \
+    start-gateway-bot | restart-gateway-bot | stop-gateway-bot | \
+    activate-cleanroom-api | activate-cleanroom-sandbox | \
+    activate-sandbox | rollback-local | \
+    activate-bot | rollback-userbot | \
+    start-api-instance | stop-api-instance | start-local-instance | \
+    stop-local-instance | enable-sandbox-instance | \
+    enable-local-instance | enable-bot-instance)
+    if [ -e "${config}/instances.json" ] ||
+      [ -L "${config}/instances.json" ]; then
+      PYTHONPATH=${app} "${python}" \
+        "${admin}/manage_instances.py" legacy-layout
+    fi
+    ;;
+  *) ;;
+esac
+
 case "$1" in
   # Статус не раскрывает env: systemctl печатает только свойства служб.
   status)
+    if [ -e "${config}/instances.json" ] ||
+      [ -L "${config}/instances.json" ]; then
+      instance_manager status
+    fi
     systemctl show "${worker_api}" "${worker_local}" \
       "${worker_sandbox}" \
       "${gateway_api}" "${gateway_local}" "${gateway_sandbox}" \
@@ -99,6 +132,10 @@ case "$1" in
       -p Id -p LoadState -p ActiveState -p SubState \
       -p UnitFileState --no-pager
     ;;
+  start-instances) instance_manager start ;;
+  stop-instances) instance_manager stop ;;
+  restart-instances) instance_manager restart ;;
+  check-instances) instance_manager check ;;
   diagnose-sandbox)
     export PYTHONPATH="${app}"
     exec "${python}" "${admin}/diagnose_sandbox.py"
@@ -181,22 +218,22 @@ case "$1" in
     exec "${python}" "${admin}/smoke_test_commands.py"
     ;;
   smoke-api)
-    smoke_worker --environment-file "${api_env}"
+    smoke_worker --instance-mode api
     ;;
   smoke-local)
     smoke_worker --environment-file "${local_env}"
     ;;
   smoke-sandbox)
-    smoke_worker --environment-file "${sandbox_env}"
+    smoke_worker --instance-mode codex
     ;;
   smoke-sandbox-task)
-    smoke_worker --environment-file "${sandbox_env}" --task
+    smoke_worker --instance-mode codex --task
     ;;
   smoke-thread-workspace)
-    smoke_worker --environment-file "${sandbox_env}" --thread-workspace
+    smoke_worker --instance-mode codex --thread-workspace
     ;;
   smoke-sandbox-link)
-    smoke_worker --environment-file "${sandbox_env}" --external-link
+    smoke_worker --instance-mode codex --external-link
     ;;
   # Python glob одинаково обрабатывает отсутствие и несколько
   # совпадений во всех оболочках. Путь поиска жёстко задан helper,
@@ -330,6 +367,10 @@ PY
   # Автозапуск настраивается отдельно от текущего состояния служб.
   # Взаимоисключающие варианты отключаются до включения выбранного.
   enable-instances)
+    if [ -e "${config}/instances.json" ] ||
+      [ -L "${config}/instances.json" ]; then
+      instance_manager enable
+    fi
     systemctl enable "${worker_api}" "${worker_local}" \
       "${gateway_api}" "${gateway_local}"
     ;;

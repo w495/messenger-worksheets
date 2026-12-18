@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from contextlib import redirect_stdout
-from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -129,37 +127,21 @@ class ModelTimeoutTest(unittest.TestCase):
                 self.assertEqual(error.exception.timeout, 1800)
 
     def test_provision_generated_profiles_use_uniform_timeouts(self):
-        """Проверяет генерируемые env всех профилей без доступа к боевым конфигам."""
-        generated = {}
-        token = "test-transport-token-" * 4
-        legacy = {
-            "WORKSHEET_CODEX_TRANSPORT_TOKEN": token,
-            "WORKSHEET_MESSENGER_TOKEN": "test-messenger-token",
+        """Проверяет таймауты чистого deployment-плана API, Codex и совместимых профилей."""
+        config = {
+            "expected_email": "test@example.test",
+            "instances": {"api": {"invite": "api"}, "local_user": {"invite": "local"}},
+            "bot": {"expected_name": "test-bot", "token_file": "/test-token", "base_url": ""},
         }
-        worker = {"WORKSHEET_CODEX_TRANSPORT_TOKEN": token}
-        messenger = Mock()
-        messenger.resolve_invite.side_effect = [
-            {"found": True, "chat": {"id": "0/0/11111111-1111-4111-8111-111111111111"}},
-            {"found": True, "chat": {"id": "0/0/22222222-2222-4222-8222-222222222222"}},
-        ]
-        with tempfile.TemporaryDirectory() as directory:
-            config = Path(directory) / "config.json"
-            config.write_text(json.dumps({
-                "expected_email": "test@example.test",
-                "instances": {"api": {"invite": "api"}, "local_user": {"invite": "local"}},
-                "bot": {"expected_name": "test-bot", "token_file": "/test-token", "base_url": ""},
-            }))
-            with patch.object(provision_instances.os, "geteuid", return_value=0), \
-                    patch.object(sys, "argv", ["provision_instances.py", "--config", str(config)]), \
-                    patch.object(provision_instances, "ETC", Path(directory)), \
-                    patch.object(provision_instances, "read_env", side_effect=[legacy, worker]), \
-                    patch.object(provision_instances, "read_token_file", return_value="test-bot-token"), \
-                    patch.object(provision_instances, "local_user_profile", return_value=("test-model", "high")), \
-                    patch.object(provision_instances, "native_codex", return_value="/test/codex"), \
-                    patch.object(provision_instances, "write_env", side_effect=lambda path, values: generated.update({path.name: values.copy()})), \
-                    patch("messenger_user_client.MessengerUserClient", return_value=messenger), \
-                    redirect_stdout(StringIO()):
-                provision_instances.main()
+        generated = provision_instances.build_plan(
+            config,
+            {"api": "0/0/11111111-1111-4111-8111-111111111111",
+             "sandbox-admin": "0/0/22222222-2222-4222-8222-222222222222"},
+            {"worker.env": {"WORKSHEET_CODEX_TRANSPORT_TOKEN": "test-api-token-" * 4,
+                            "WORKSHEET_CODEX_API_KEY": "test-api-key"}},
+            messenger_token="test-messenger-token", binary="/test/codex",
+            native_profile=("test-model", "high"), bot_token="test-bot-token",
+        )["envs"]
         self.assertEqual(set(generated), {
             "worker.env", "worker-local-user.env", "worker-sandbox-admin.env",
             "gateway-api.env", "gateway-local-user.env", "gateway-sandbox-admin.env", "gateway-bot.env",

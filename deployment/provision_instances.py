@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve configured Messenger invites and write two isolated instance envs."""
+"""Настроить независимые экземпляры: один чат и явный режим на каждый."""
 
 from __future__ import annotations
 
@@ -9,16 +9,21 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import secrets
 import stat
 from tempfile import NamedTemporaryFile
 import tomllib
 import uuid
 
+from messenger_worksheets.instance_config import (
+    InstanceSpec, build_registry, parse_instances, render_gateway_unit, validate_registry,
+)
+
 
 ETC = Path("/etc/messenger-worksheets")
-LEGACY_GATEWAY_ENV = ETC / "gateway.env"
-API_WORKER_ENV = ETC / "worker.env"
+UNIT_DIRECTORY = Path("/etc/systemd/system")
+EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
 
 
 def read_env(path: Path) -> dict[str, str]:
@@ -33,8 +38,16 @@ def read_env(path: Path) -> dict[str, str]:
     Инварианты безопасности:
         Значения не печатаются и не исполняются.
     """
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size > 1024 * 1024:
+            raise ValueError("invalid environment file")
+        payload = stream.read(1024 * 1024 + 1)
+    if len(payload) > 1024 * 1024:
+        raise ValueError("environment file exceeds size limit")
     values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in payload.decode("utf-8").splitlines():
         if not line or line.startswith("#"):
             continue
         key, separator, value = line.partition("=")
@@ -89,19 +102,8 @@ def write_env(path: Path, values: dict[str, str]) -> None:
     Инварианты безопасности:
         Частично записанный env никогда не публикуется под целевым именем.
     """
-    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
-        for key, value in values.items():
-            if not key or "\n" in value or "\r" in value:
-                raise ValueError("invalid environment value")
-            stream.write(f"{key}={value}\n")
-        temporary = Path(stream.name)
-    try:
-        os.chmod(temporary, 0o600)
-        os.chown(temporary, 0, 0)
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    validate_environment(values)
+    atomic_text(path, "".join(f"{key}={value}\n" for key, value in values.items()), 0o600)
 
 
 def canonical_chat(value: object) -> str:
@@ -135,6 +137,8 @@ def chat_id_from_result(result: dict) -> str:
     Исключения:
         Отклоняет ненайденный invite, неизвестный shape и некорректный UUID.
     """
+    if not isinstance(result, dict):
+        raise ValueError("Messenger invite returned an invalid response")
     chat = result.get("chat")
     if not result.get("found") or not isinstance(chat, dict):
         raise ValueError("Messenger invite was not found")
@@ -188,206 +192,393 @@ def local_user_profile() -> tuple[str, str]:
     return model, effort
 
 
+def read_optional_env(path: Path) -> dict[str, str]:
+    """Прочитать существующий профиль без предположения о выбранном режиме.
+
+    Отсутствующий файл означает новый профиль. Ошибки доступа и повреждённый
+    путь не превращаются в пустой конфиг. Значения не исполняются и не
+    печатаются; метод нужен также для установки только одного Codex-чата.
+    """
+    try:
+        return read_env(path)
+    except FileNotFoundError:
+        return {}
+
+
+def read_registry(path: Path) -> dict | None:
+    """Прочитать ограниченный реестр прежних экземпляров без сетевых вызовов.
+
+    Реестр содержит только имена, режимы и chat ID. Симлинки, специальные
+    файлы, чрезмерный размер и неизвестная схема приводят к отказу до записи
+    нового deployment. Отсутствие файла означает первую установку.
+    """
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(descriptor, "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size > 1024 * 1024:
+            raise ValueError("invalid instance registry file")
+        data = stream.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise ValueError("instance registry exceeds size limit")
+    return validate_registry(json.loads(data))
+
+
+def validate_environment(values: dict[str, str]) -> None:
+    """Проверить весь env до создания первого временного файла.
+
+    Ключи ограничены синтаксисом переменных окружения, значения — строками
+    без CR/LF. Ошибка не цитирует потенциальный секрет. Конфигурация остаётся
+    данными: shell-подстановка и исполнение не выполняются.
+    """
+    for key, value in values.items():
+        if (not isinstance(key, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", key)
+                or not isinstance(value, str) or "\n" in value or "\r" in value):
+            raise ValueError("invalid environment value")
+
+
+def atomic_text(path: Path, text: str, mode: int) -> None:
+    """Атомарно записать root-owned текст внутри фиксированного deployment-пути.
+
+    Родительские каталоги не должны быть симлинками. Временный файл создаётся
+    рядом с целью, получает заданный mode и root owner до rename. Симлинк
+    самого целевого файла не разыменовывается; временная копия удаляется и
+    при ошибке записи. Пользовательские имена предварительно проверяет
+    InstanceSpec, произвольные пути из JSON сюда не передаются.
+    """
+    if any(ancestor.is_symlink() for ancestor in (path.parent, *path.parent.parents)):
+        raise ValueError("deployment parent cannot be a symlink")
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            os.fchmod(stream.fileno(), mode)
+            os.fchown(stream.fileno(), 0, 0)
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def write_unit(path: Path, text: str) -> None:
+    """Установить один сгенерированный systemd unit с правами root:root 0644."""
+    atomic_text(path, text, 0o644)
+
+
+def write_registry(path: Path, registry: dict) -> None:
+    """Опубликовать проверенный реестр последним, без секретов и приглашений.
+
+    Файл имеет права root:root 0600. Пока env или units не записаны успешно,
+    вызывающий код не выполняет этот шаг и прежний реестр остаётся на месте.
+    """
+    checked = validate_registry(registry)
+    atomic_text(path, json.dumps(checked, ensure_ascii=False, indent=2) + "\n", 0o600)
+
+
+def transport_token(existing: dict[str, str], fallback: dict[str, str], used: list[str]) -> str:
+    """Сохранить прежний корректный transport token либо создать новый.
+
+    Worker-профиль имеет приоритет над совместимым старым gateway. Пустое
+    отсутствующее значение заменяется криптостойким токеном; повреждённый
+    или уже используемый другим профилем секрет вызывает явный отказ,
+    а не незаметную ротацию. Секреты не включаются в ошибки.
+    """
+    token = existing.get("WORKSHEET_CODEX_TRANSPORT_TOKEN") or fallback.get("WORKSHEET_CODEX_TRANSPORT_TOKEN")
+    if token is None or token == "":
+        token = secrets.token_hex(32)
+    if not isinstance(token, str) or len(token) < 32 or any(char.isspace() for char in token):
+        raise ValueError("invalid existing transport token")
+    if any(hmac.compare_digest(token, previous) for previous in used):
+        raise ValueError("worker profiles must use distinct transport tokens")
+    used.append(token)
+    return token
+
+
+def worker_profile(
+    existing: dict[str, str], *, provider: str, token: str, binary: str,
+    model: str, effort: str, port: str, directory: str,
+) -> dict[str, str]:
+    """Построить worker env, сохранив модель и effort существующего профиля.
+
+    Provider, loopback-порт, TLS-пути и полученный transport token задаёт
+    deployment. Операторские модель и уровень не возвращаются к дефолту
+    при каждом обновлении. Прочие прежние поля сохраняются как данные;
+    весь результат проверяется до записи.
+    """
+    values = dict(existing)
+    values.setdefault("WORKSHEET_CODEX_MODEL", model)
+    values.setdefault("WORKSHEET_CODEX_REASONING_EFFORT", effort)
+    if (not isinstance(values["WORKSHEET_CODEX_MODEL"], str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", values["WORKSHEET_CODEX_MODEL"])
+            or not isinstance(values["WORKSHEET_CODEX_REASONING_EFFORT"], str)
+            or values["WORKSHEET_CODEX_REASONING_EFFORT"] not in EFFORTS):
+        raise ValueError("invalid existing worker model or effort")
+    values.update({
+        "WORKSHEET_CODEX_PROVIDER": provider,
+        "WORKSHEET_CODEX_BINARY": binary,
+        "WORKSHEET_CODEX_TASK_TIMEOUT": "1800",
+        "WORKSHEET_CODEX_CHAT_TIMEOUT": "1800",
+        "WORKSHEET_CODEX_MAX_CONCURRENT_JOBS": "4",
+        "WORKSHEET_CODEX_LISTEN": "127.0.0.1",
+        "WORKSHEET_CODEX_PORT": port,
+        "WORKSHEET_CODEX_TLS_CERT": str(ETC / directory / "server.crt"),
+        "WORKSHEET_CODEX_TLS_KEY": str(ETC / directory / "server.key"),
+        "WORKSHEET_CODEX_TRANSPORT_TOKEN": token,
+    })
+    if provider in {"sandbox_admin", "local_user"}:
+        values.setdefault("WORKSHEET_ENABLE_IMAGE_GENERATION", "true")
+    validate_environment(values)
+    return values
+
+
+def validate_bot(config: dict, specs: tuple[InstanceSpec, ...]) -> dict | None:
+    """Проверить необязательный экспериментальный Team-бот до любых записей.
+
+    Совместимый бот требует ровно api/api и sandbox-admin/codex. Его
+    команды переключения обслуживают эти фиксированные службы; другие
+    имена могли бы оставить второй polling-процесс того же чата.
+    В обычной одиночной установке объект bot не нужен и токен не читается.
+    """
+    bot = config.get("bot")
+    if bot is None:
+        return None
+    if (not isinstance(bot, dict) or not isinstance(bot.get("expected_name"), str)
+            or not isinstance(bot.get("token_file"), str)
+            or bot.get("auth_scheme", "OAuth") not in {"OAuth", "OAuthTeam"}
+            or not isinstance(bot.get("base_url", ""), str)
+            or (bot.get("organization_id") is not None
+                and (type(bot["organization_id"]) is not int or bot["organization_id"] <= 0))):
+        raise ValueError("invalid Team bot configuration")
+    name = bot["expected_name"].strip()
+    if not name or len(name) > 100 or any(ord(char) < 32 or ord(char) == 127 for char in name):
+        raise ValueError("invalid Team bot display name")
+    if len(specs) != 2 or sorted(spec.mode for spec in specs) != ["api", "codex"]:
+        raise ValueError("Team bot requires one api and one codex instance")
+    if {spec.name: spec.mode for spec in specs} != {"api": "api", "sandbox-admin": "codex"}:
+        raise ValueError("Team bot requires the compatible api/sandbox-admin layout")
+    return {**bot, "expected_name": name}
+
+
+def build_plan(
+    config: dict, resolved: dict[str, str], existing: dict[str, dict[str, str]], *,
+    messenger_token: str, binary: str, native_profile: tuple[str, str],
+    previous_registry: dict | None = None, bot_token: str | None = None,
+) -> dict:
+    """Собрать проверенный план env, units и registry без записи и сети.
+
+    existing индексируется фиксированными basename профилей. Для нового
+    режима Codex не требуется API key или второй чат. Переключение mode
+    сохраняет имя экземпляра и StateDirectory; перепривязка того же имени
+    к другому chat ID отклоняется, чтобы не смешать историю.
+
+    Все конфигурационные ошибки, коллизии токенов, неверные источники и
+    неполный экспериментальный bot обнаруживаются до первого write.
+    """
+    specs = parse_instances(config)
+    expected_email = config.get("expected_email")
+    if (not isinstance(expected_email, str) or "@" not in expected_email
+            or len(expected_email) > 254 or any(char in expected_email for char in "\r\n")):
+        raise ValueError("invalid expected Messenger email")
+    if config.get("messenger_backend", "cleanroom") != "cleanroom":
+        raise ValueError("messenger_backend must be cleanroom")
+    if not isinstance(messenger_token, str) or not messenger_token or any(char.isspace() for char in messenger_token):
+        raise ValueError("invalid Messenger OAuth")
+    bot = validate_bot(config, specs)
+    registry = build_registry(specs, resolved, previous_registry)
+    previous_chats = {row["name"]: row["chat_id"] for row in previous_registry["instances"]} if previous_registry is not None else {}
+    for spec in specs:
+        old_chat = existing.get(spec.env_name, {}).get("WORKSHEET_MESSENGER_CHAT_ID") or previous_chats.get(spec.name)
+        if old_chat is not None and old_chat != resolved[spec.name]:
+            raise ValueError("existing instance is bound to another chat; use a new name")
+    api_needed = any(spec.mode == "api" for spec in specs)
+    api_existing = existing.get("worker.env", {})
+    if api_needed:
+        api_key = api_existing.get("WORKSHEET_CODEX_API_KEY")
+        if not isinstance(api_key, str) or not api_key or any(char.isspace() for char in api_key):
+            raise ValueError("api mode requires a configured OpenAI API key")
+    envs, used = {}, []
+    api_token = None
+    if api_needed:
+        api_token = transport_token(api_existing, existing.get("gateway.env", {}), used)
+    elif api_existing.get("WORKSHEET_CODEX_TRANSPORT_TOKEN"):
+        # Неиспользуемый API-профиль не переписывается, но новый native
+        # профиль также не должен случайно получить его прежний секрет.
+        transport_token(api_existing, {}, used)
+    native_existing = existing.get("worker-sandbox-admin.env", {})
+    native_token = transport_token(native_existing, existing.get("gateway-sandbox-admin.env", {}), used)
+    native_model, native_effort = native_profile
+    envs["worker-sandbox-admin.env"] = worker_profile(
+        native_existing, provider="sandbox_admin", token=native_token, binary=binary,
+        model=native_model, effort=native_effort, port="8445", directory="sandbox-admin",
+    )
+    if api_needed:
+        envs["worker.env"] = worker_profile(
+            api_existing, provider="responses_direct", token=api_token, binary=binary,
+            model="gpt-5.3-codex", effort="high", port="8443", directory="worker",
+        )
+    common = {
+        "WORKSHEET_MESSENGER_BACKEND": "cleanroom",
+        "WORKSHEET_MESSENGER_TOKEN": messenger_token,
+        "WORKSHEET_MESSENGER_EMAIL": expected_email.strip().casefold(),
+        "WORKSHEET_REPLY_IN_THREADS": "true",
+        "WORKSHEET_ALLOW_TASKS_FROM_ANY_PARTICIPANT": "true",
+        "WORKSHEET_CODEX_TASK_RPC_TIMEOUT": "1860",
+        "WORKSHEET_CODEX_CHAT_RPC_TIMEOUT": "1860",
+    }
+    native_route = {
+        "WORKSHEET_CODEX_WORKER_URL": "https://127.0.0.1:8445/v1/codex-worksheet-jobs",
+        "WORKSHEET_CODEX_WORKER_CA": str(ETC / "ca-sandbox-admin.crt"),
+        "WORKSHEET_CODEX_TRANSPORT_TOKEN": native_token,
+    }
+    for spec in specs:
+        values = {
+            **common, **native_route,
+            "WORKSHEET_INSTANCE_NAME": spec.name,
+            "WORKSHEET_INSTANCE_MODE": spec.mode,
+            "WORKSHEET_MESSENGER_CHAT_ID": resolved[spec.name],
+        }
+        if spec.mode == "api":
+            values.update({
+                "WORKSHEET_CODEX_WORKER_URL": "https://127.0.0.1:8443/v1/codex-worksheet-jobs",
+                "WORKSHEET_CODEX_WORKER_CA": str(ETC / "ca-api.crt"),
+                "WORKSHEET_CODEX_TRANSPORT_TOKEN": api_token,
+                "WORKSHEET_TASK_WORKER_URL": native_route["WORKSHEET_CODEX_WORKER_URL"],
+                "WORKSHEET_TASK_WORKER_CA": native_route["WORKSHEET_CODEX_WORKER_CA"],
+                "WORKSHEET_TASK_WORKER_TRANSPORT_TOKEN": native_token,
+            })
+        envs[spec.env_name] = values
+    legacy_local = "local_user" in config["instances"]
+    local_existing = existing.get("worker-local-user.env", {})
+    if legacy_local or local_existing:
+        local_token = transport_token(local_existing, existing.get("gateway-local-user.env", {}), used)
+        envs["worker-local-user.env"] = worker_profile(
+            local_existing, provider="local_user", token=local_token, binary=binary,
+            model=native_model, effort=native_effort, port="8444", directory="local-user",
+        )
+        local_spec = next((spec for spec in specs if spec.name == "sandbox-admin"), None)
+        if local_spec is not None:
+            envs["gateway-local-user.env"] = {
+                **common,
+                "WORKSHEET_MESSENGER_CHAT_ID": resolved[local_spec.name],
+                "WORKSHEET_CODEX_WORKER_URL": "https://127.0.0.1:8444/v1/codex-worksheet-jobs",
+                "WORKSHEET_CODEX_WORKER_CA": str(ETC / "ca-local-user.crt"),
+                "WORKSHEET_CODEX_TRANSPORT_TOKEN": local_token,
+            }
+    if bot is not None:
+        if not bot_token or any(char.isspace() for char in bot_token):
+            raise ValueError("Team bot requires a configured token")
+        api_name = next(spec.name for spec in specs if spec.mode == "api")
+        codex_name = next(spec.name for spec in specs if spec.mode == "codex")
+        envs["gateway-bot.env"] = {
+            "WORKSHEET_CODEX_TASK_RPC_TIMEOUT": "1860",
+            "WORKSHEET_CODEX_CHAT_RPC_TIMEOUT": "1860",
+            "WORKSHEET_BOT_TOKEN": bot_token,
+            "WORKSHEET_BOT_AUTH_SCHEME": bot.get("auth_scheme", "OAuth"),
+            "WORKSHEET_BOT_BASE_URL": bot.get("base_url", "https://botapi.messenger.yandex.net/bot/v1/"),
+            "WORKSHEET_BOT_EXPECTED_NAME": bot["expected_name"],
+            "WORKSHEET_BOT_API_CHAT_ID": resolved[api_name],
+            "WORKSHEET_BOT_SANDBOX_CHAT_ID": resolved[codex_name],
+            "WORKSHEET_BOT_API_WORKER_URL": "https://127.0.0.1:8443/v1/codex-worksheet-jobs",
+            "WORKSHEET_BOT_API_WORKER_TOKEN": api_token,
+            "WORKSHEET_BOT_API_WORKER_CA": str(ETC / "ca-api.crt"),
+            "WORKSHEET_BOT_API_TASK_URL": native_route["WORKSHEET_CODEX_WORKER_URL"],
+            "WORKSHEET_BOT_API_TASK_TOKEN": native_token,
+            "WORKSHEET_BOT_API_TASK_CA": native_route["WORKSHEET_CODEX_WORKER_CA"],
+            "WORKSHEET_BOT_SANDBOX_WORKER_URL": native_route["WORKSHEET_CODEX_WORKER_URL"],
+            "WORKSHEET_BOT_SANDBOX_WORKER_TOKEN": native_token,
+            "WORKSHEET_BOT_SANDBOX_WORKER_CA": native_route["WORKSHEET_CODEX_WORKER_CA"],
+            "WORKSHEET_ALLOW_TASKS_FROM_ANY_PARTICIPANT": "true",
+            "WORKSHEET_REPLY_IN_THREADS": "true",
+            **({"WORKSHEET_BOT_EXPECTED_ORGANIZATION_ID": str(bot["organization_id"])}
+               if bot.get("organization_id") is not None else {}),
+        }
+    for values in envs.values():
+        validate_environment(values)
+    units = {spec.unit_name: render_gateway_unit(spec) for spec in specs}
+    return {"envs": envs, "units": units, "registry": registry}
+
+
+def provision(config: dict) -> dict:
+    """Проверить аккаунт и все чаты, затем опубликовать готовый deployment-план.
+
+    До первой записи разрешаются все приглашения, проверяются прежний реестр,
+    привязки имён к чатам, токены worker и необязательного бота. Env-файлы
+    записываются с 0600, units — с 0644, реестр публикуется последним. Метод
+    не запускает и не останавливает службы и не удаляет прежние данные.
+    """
+    specs = parse_instances(config)
+    expected_email = config.get("expected_email")
+    if not isinstance(expected_email, str) or "@" not in expected_email:
+        raise ValueError("invalid expected Messenger email")
+    if config.get("messenger_backend", "cleanroom") != "cleanroom":
+        raise ValueError("messenger_backend must be cleanroom")
+    bot = validate_bot(config, specs)
+    filenames = {"gateway.env", "worker.env", "worker-sandbox-admin.env", "worker-local-user.env",
+                 "gateway-api.env", "gateway-sandbox-admin.env", "gateway-local-user.env", *(spec.env_name for spec in specs)}
+    existing = {name: read_optional_env(ETC / name) for name in sorted(filenames)}
+    previous = read_registry(ETC / "instances.json")
+    if previous is None:
+        old_rows = []
+        for name, mode in (("api", "api"), ("sandbox-admin", "codex")):
+            old_chat = existing.get(f"gateway-{name}.env", {}).get("WORKSHEET_MESSENGER_CHAT_ID")
+            if old_chat is not None:
+                old_rows.append({"name": name, "mode": mode, "chat_id": canonical_chat(old_chat)})
+        if old_rows:
+            previous = validate_registry({"version": 1, "instances": old_rows, "retired": []})
+    token_file = config.get("token_file")
+    if token_file is not None:
+        if not isinstance(token_file, str):
+            raise ValueError("token_file must be a path string")
+        messenger_token = read_token_file(Path(token_file), "w495")
+    else:
+        messenger_token = existing["gateway.env"].get("WORKSHEET_MESSENGER_TOKEN", "")
+    bot_token = read_token_file(Path(bot["token_file"]), "w495") if bot is not None else None
+    native_existing = existing["worker-sandbox-admin.env"]
+    if native_existing.get("WORKSHEET_CODEX_MODEL") and native_existing.get("WORKSHEET_CODEX_REASONING_EFFORT"):
+        native_profile = (native_existing["WORKSHEET_CODEX_MODEL"], native_existing["WORKSHEET_CODEX_REASONING_EFFORT"])
+    else:
+        native_profile = local_user_profile()
+    binary = native_codex()
+    from messenger_user_client import MessengerUserClient
+    messenger = MessengerUserClient(
+        messenger_token, account="personal", expected_email=expected_email,
+        enforce_account_class=False, timeout=12,
+    )
+    messenger.identity()
+    resolved = {spec.name: chat_id_from_result(messenger.resolve_invite(spec.invite)) for spec in specs}
+    plan = build_plan(
+        config, resolved, existing, messenger_token=messenger_token, binary=binary,
+        native_profile=native_profile, previous_registry=previous, bot_token=bot_token,
+    )
+    for name, values in plan["envs"].items():
+        write_env(ETC / name, values)
+    for name, text in plan["units"].items():
+        write_unit(UNIT_DIRECTORY / name, text)
+    write_registry(ETC / "instances.json", plan["registry"])
+    for row in plan["registry"]["instances"]:
+        print(f"configured_instance={row['name']} mode={row['mode']} chat_id={row['chat_id']}")
+    return plan
+
+
 def main() -> None:
-    """Разрешить два invite и атомарно сформировать изолированные instance env.
+    """Установить один или несколько независимо настроенных экземпляров сервиса.
 
-    Исключения:
-        Отклоняет запуск без root, неверный config/identity/invite, совпадающие
-        чаты, несогласованные transport tokens и недопустимый backend.
-
-    Побочные эффекты:
-        Выполняет read-only Messenger identity/invite запросы, может ротировать
-        новые transport tokens и заменяет root-owned worker/gateway env-файлы.
-
-    Инварианты безопасности:
-        OAuth читается только из защищённого файла; секреты не печатаются;
-        backend выбирается явно без автоматического fallback.
+    Root-права проверяются до чтения конфигурации с путями к OAuth. Значения
+    секретов не печатаются. Режимы и имена берутся только из проверенной
+    модели экземпляров; одноимённые службы и история сохраняют прежние пути.
     """
     if os.geteuid() != 0:
         raise SystemExit("Run instance provisioning with sudo.")
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, required=True)
     args = parser.parse_args()
-    config = json.loads(args.config.read_text(encoding="utf-8"))
-    expected_email = config.get("expected_email")
-    token_file = config.get("token_file")
-    messenger_backend = config.get("messenger_backend", "cleanroom")
-    bot = config.get("bot")
-    instances = config.get("instances")
-    if not isinstance(expected_email, str) or not isinstance(instances, dict):
-        raise ValueError("invalid instance config")
-    if messenger_backend != "cleanroom":
-        raise ValueError("messenger_backend must be cleanroom")
-    if set(instances) != {"api", "local_user"}:
-        raise ValueError("instance config must contain api and local_user")
-    if bot is not None and (
-        not isinstance(bot, dict)
-        or not isinstance(bot.get("expected_name"), str)
-        or not isinstance(bot.get("token_file"), str)
-        or bot.get("auth_scheme", "OAuth") not in {"OAuth", "OAuthTeam"}
-        or not isinstance(bot.get("base_url", ""), str)
-        or (bot.get("organization_id") is not None
-            and type(bot.get("organization_id")) is not int)
-    ):
-        raise ValueError("bot config must contain expected_name and token_file")
-
-    legacy = read_env(LEGACY_GATEWAY_ENV)
-    worker = read_env(API_WORKER_ENV)
-    if token_file is not None:
-        if not isinstance(token_file, str):
-            raise ValueError("token_file must be a path string")
-        messenger_token = read_token_file(Path(token_file), "w495")
-    else:
-        messenger_token = legacy["WORKSHEET_MESSENGER_TOKEN"]
-    from messenger_user_client import MessengerUserClient
-    client_options = {
-        "account": "personal",
-        "expected_email": expected_email,
-        "enforce_account_class": False,
-        "timeout": 12,
-    }
-
-    messenger = MessengerUserClient(messenger_token, **client_options)
-    messenger.identity()
-    resolved: dict[str, str] = {}
-    for name in ("api", "local_user"):
-        spec = instances[name]
-        if not isinstance(spec, dict) or not isinstance(spec.get("invite"), str):
-            raise ValueError(f"invalid {name} instance")
-        resolved[name] = chat_id_from_result(messenger.resolve_invite(spec["invite"]))
-    if resolved["api"] == resolved["local_user"]:
-        raise ValueError("api and local_user invites resolved to the same chat")
-
-    api_token = worker["WORKSHEET_CODEX_TRANSPORT_TOKEN"]
-    if api_token != legacy["WORKSHEET_CODEX_TRANSPORT_TOKEN"] or len(api_token) < 32:
-        raise ValueError("legacy API transport token is inconsistent")
-    worker["WORKSHEET_CODEX_PROVIDER"] = "responses_direct"
-    worker["WORKSHEET_CODEX_MODEL"] = "gpt-5.3-codex"
-    worker["WORKSHEET_CODEX_REASONING_EFFORT"] = "high"
-    worker["WORKSHEET_CODEX_TASK_TIMEOUT"] = "1800"
-    worker["WORKSHEET_CODEX_CHAT_TIMEOUT"] = "1800"
-    worker["WORKSHEET_CODEX_MAX_CONCURRENT_JOBS"] = "4"
-    write_env(API_WORKER_ENV, worker)
-    local_gateway_path = ETC / "gateway-local-user.env"
-    if local_gateway_path.exists():
-        local_token = read_env(local_gateway_path).get("WORKSHEET_CODEX_TRANSPORT_TOKEN", "")
-    else:
-        local_token = ""
-    if len(local_token) < 32 or hmac.compare_digest(local_token, api_token):
-        local_token = secrets.token_hex(32)
-    sandbox_gateway_path = ETC / "gateway-sandbox-admin.env"
-    if sandbox_gateway_path.exists():
-        sandbox_token = read_env(sandbox_gateway_path).get("WORKSHEET_CODEX_TRANSPORT_TOKEN", "")
-    else:
-        sandbox_token = ""
-    if len(sandbox_token) < 32 \
-            or hmac.compare_digest(sandbox_token, api_token) \
-            or hmac.compare_digest(sandbox_token, local_token):
-        sandbox_token = secrets.token_hex(32)
-
-    common_gateway = {
-        "WORKSHEET_MESSENGER_BACKEND": messenger_backend,
-        "WORKSHEET_MESSENGER_TOKEN": messenger_token,
-        "WORKSHEET_MESSENGER_EMAIL": expected_email,
-        "WORKSHEET_REPLY_IN_THREADS": "true",
-        "WORKSHEET_CODEX_TASK_RPC_TIMEOUT": "1860",
-        "WORKSHEET_CODEX_CHAT_RPC_TIMEOUT": "1860",
-    }
-    write_env(ETC / "gateway-api.env", {
-        **common_gateway,
-        "WORKSHEET_MESSENGER_CHAT_ID": resolved["api"],
-        "WORKSHEET_ALLOW_TASKS_FROM_ANY_PARTICIPANT": "true",
-        "WORKSHEET_CODEX_WORKER_CA": str(ETC / "ca-api.crt"),
-        "WORKSHEET_CODEX_WORKER_URL": "https://127.0.0.1:8443/v1/codex-worksheet-jobs",
-        "WORKSHEET_CODEX_TRANSPORT_TOKEN": api_token,
-        "WORKSHEET_TASK_WORKER_URL": "https://127.0.0.1:8445/v1/codex-worksheet-jobs",
-        "WORKSHEET_TASK_WORKER_TRANSPORT_TOKEN": sandbox_token,
-        "WORKSHEET_TASK_WORKER_CA": str(ETC / "ca-sandbox-admin.crt"),
-    })
-    write_env(local_gateway_path, {
-        **common_gateway,
-        "WORKSHEET_MESSENGER_CHAT_ID": resolved["local_user"],
-        "WORKSHEET_ALLOW_TASKS_FROM_ANY_PARTICIPANT": "true",
-        "WORKSHEET_CODEX_WORKER_CA": str(ETC / "ca-local-user.crt"),
-        "WORKSHEET_CODEX_WORKER_URL": "https://127.0.0.1:8444/v1/codex-worksheet-jobs",
-        "WORKSHEET_CODEX_TRANSPORT_TOKEN": local_token,
-    })
-    write_env(sandbox_gateway_path, {
-        **common_gateway,
-        "WORKSHEET_MESSENGER_CHAT_ID": resolved["local_user"],
-        "WORKSHEET_ALLOW_TASKS_FROM_ANY_PARTICIPANT": "true",
-        "WORKSHEET_CODEX_WORKER_CA": str(ETC / "ca-sandbox-admin.crt"),
-        "WORKSHEET_CODEX_WORKER_URL": "https://127.0.0.1:8445/v1/codex-worksheet-jobs",
-        "WORKSHEET_CODEX_TRANSPORT_TOKEN": sandbox_token,
-    })
-    if bot is not None:
-        bot_name = bot["expected_name"].strip()
-        if not bot_name or len(bot_name) > 100 or "\n" in bot_name or "\r" in bot_name:
-            raise ValueError("invalid Team bot display name")
-        bot_token = read_token_file(Path(bot["token_file"]), "w495")
-        write_env(ETC / "gateway-bot.env", {
-            "WORKSHEET_CODEX_TASK_RPC_TIMEOUT": "1860",
-            "WORKSHEET_CODEX_CHAT_RPC_TIMEOUT": "1860",
-            "WORKSHEET_BOT_TOKEN": bot_token,
-            "WORKSHEET_BOT_AUTH_SCHEME": bot.get("auth_scheme", "OAuth"),
-            "WORKSHEET_BOT_BASE_URL": bot.get(
-                "base_url", "https://botapi.messenger.yandex.net/bot/v1/",
-            ),
-            "WORKSHEET_BOT_EXPECTED_NAME": bot_name,
-            "WORKSHEET_BOT_API_CHAT_ID": resolved["api"],
-            "WORKSHEET_BOT_SANDBOX_CHAT_ID": resolved["local_user"],
-            "WORKSHEET_BOT_API_WORKER_URL": "https://127.0.0.1:8443/v1/codex-worksheet-jobs",
-            "WORKSHEET_BOT_API_WORKER_TOKEN": api_token,
-            "WORKSHEET_BOT_API_WORKER_CA": str(ETC / "ca-api.crt"),
-            "WORKSHEET_BOT_API_TASK_URL": "https://127.0.0.1:8445/v1/codex-worksheet-jobs",
-            "WORKSHEET_BOT_API_TASK_TOKEN": sandbox_token,
-            "WORKSHEET_BOT_API_TASK_CA": str(ETC / "ca-sandbox-admin.crt"),
-            "WORKSHEET_BOT_SANDBOX_WORKER_URL": "https://127.0.0.1:8445/v1/codex-worksheet-jobs",
-            "WORKSHEET_BOT_SANDBOX_WORKER_TOKEN": sandbox_token,
-            "WORKSHEET_BOT_SANDBOX_WORKER_CA": str(ETC / "ca-sandbox-admin.crt"),
-            "WORKSHEET_ALLOW_TASKS_FROM_ANY_PARTICIPANT": "true",
-            "WORKSHEET_REPLY_IN_THREADS": "true",
-            **(
-                {"WORKSHEET_BOT_EXPECTED_ORGANIZATION_ID": str(bot["organization_id"])}
-                if bot.get("organization_id") is not None else {}
-            ),
-        })
-    local_model, local_effort = local_user_profile()
-    write_env(ETC / "worker-local-user.env", {
-        "WORKSHEET_CODEX_PROVIDER": "local_user",
-        "WORKSHEET_CODEX_BINARY": native_codex(),
-        "WORKSHEET_CODEX_MODEL": local_model,
-        "WORKSHEET_CODEX_REASONING_EFFORT": local_effort,
-        "WORKSHEET_CODEX_TASK_TIMEOUT": "1800",
-        "WORKSHEET_CODEX_CHAT_TIMEOUT": "1800",
-        "WORKSHEET_CODEX_MAX_CONCURRENT_JOBS": "4",
-        "WORKSHEET_ENABLE_IMAGE_GENERATION": "true",
-        "WORKSHEET_CODEX_LISTEN": "127.0.0.1",
-        "WORKSHEET_CODEX_PORT": "8444",
-        "WORKSHEET_CODEX_TLS_CERT": str(ETC / "local-user/server.crt"),
-        "WORKSHEET_CODEX_TLS_KEY": str(ETC / "local-user/server.key"),
-        "WORKSHEET_CODEX_TRANSPORT_TOKEN": local_token,
-    })
-    write_env(ETC / "worker-sandbox-admin.env", {
-        "WORKSHEET_CODEX_PROVIDER": "sandbox_admin",
-        "WORKSHEET_CODEX_BINARY": native_codex(),
-        "WORKSHEET_CODEX_MODEL": local_model,
-        "WORKSHEET_CODEX_REASONING_EFFORT": local_effort,
-        "WORKSHEET_CODEX_TASK_TIMEOUT": "1800",
-        "WORKSHEET_CODEX_CHAT_TIMEOUT": "1800",
-        "WORKSHEET_CODEX_MAX_CONCURRENT_JOBS": "4",
-        "WORKSHEET_ENABLE_IMAGE_GENERATION": "true",
-        "WORKSHEET_CODEX_LISTEN": "127.0.0.1",
-        "WORKSHEET_CODEX_PORT": "8445",
-        "WORKSHEET_CODEX_TLS_CERT": str(ETC / "sandbox-admin/server.crt"),
-        "WORKSHEET_CODEX_TLS_KEY": str(ETC / "sandbox-admin/server.key"),
-        "WORKSHEET_CODEX_TRANSPORT_TOKEN": sandbox_token,
-    })
-    for name, chat_id in resolved.items():
-        print(f"resolved_instance={name} chat_id={chat_id}")
-    if bot is not None:
-        print(f"team_bot_configured expected_name={bot_name}")
-    print(f"local_user_profile model={local_model} reasoning_effort={local_effort}")
+    provision(json.loads(args.config.read_text(encoding="utf-8")))
 
 
 if __name__ == "__main__":
