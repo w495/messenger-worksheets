@@ -264,16 +264,18 @@ def job_control(
 
 def worker_capabilities(
     endpoint: str, *, transport_token: str | None = None, ca_file: str | None = None,
+    timeout: int = 10,
 ) -> dict:
     """Прочитать действующие model/effort/mode worker без выдачи приватных настроек.
 
-    Параметры задают тот же профиль, что submit. Возвращает только четыре
+    Параметры задают тот же профиль, что submit; timeout ограничивает
+    сетевое ожидание, по умолчанию 10 секунд. Возвращает только четыре
     allowlist-поля; отсутствующие model/effort остаются None. Повреждённый ответ
     вызывает ValueError; сетевые ошибки передаются. Не загружает конфиги шлюза
     и не раскрывает endpoint модели, ключи, HOME или пути пользователя.
     """
     result = control_request(endpoint, "/capabilities", method="GET",
-                             transport_token=transport_token, ca_file=ca_file)
+                             transport_token=transport_token, ca_file=ca_file, timeout=timeout)
     if (result.keys() != {"model", "reasoning_effort", "mode", "task_supported"}
             or result["mode"] not in {"responses_direct", "openai", "direct_openai", "endpoint", "local_user", "sandbox_admin"}
             or type(result["task_supported"]) is not bool

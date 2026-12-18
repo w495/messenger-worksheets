@@ -82,7 +82,7 @@ for module in bot_api bot_gateway codex_rpc codex_worker model_http \
   instance_config \
   personal_messenger worksheet thread_context thread_workspace \
   chat_commands \
-  request_options process_supervisor cloud_gateway; do
+  request_options response_profile process_supervisor cloud_gateway; do
   install -m 0644 -o root -g root \
     "${package}/messenger_worksheets/${module}.py" \
     "${app}/messenger_worksheets/${module}.py"

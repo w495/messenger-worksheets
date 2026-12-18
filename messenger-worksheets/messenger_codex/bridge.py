@@ -20,6 +20,7 @@ from collections.abc import Callable
 from urllib.error import HTTPError, URLError
 
 from messenger_worksheets.text_messages import split_messages, utf16_length
+from messenger_worksheets.response_profile import strip_profile
 
 
 PAGE_SIZE = 100
@@ -943,6 +944,7 @@ class Bridge:
                         ).fetchone()
                         if service_payload or (not known_answer and self._is_context_service_message(text)):
                             continue
+                        text = strip_profile(text)
                         role = "assistant"
                     else:
                         role = "user"
@@ -1012,7 +1014,7 @@ class Bridge:
         return bool(re.fullmatch(
             r"(?:`[^`\n]{1,32}`\s*)?(?:Сообщение принято в обработку|Задача (?:запущена|выполняется))\s*[….]*"
             r"|[✅❌]\s*(?:Готово|Ошибка)\."
-            r"|(?:Контекст треда очищен|Задача остановлена)\.", text.strip(),
+            r"|(?:Контекст треда очищен|Задача остановлена)\.", strip_profile(text).strip(),
         ))
 
     def _reset_thread_context(self, thread_id: int, stamp: int) -> None:
@@ -1137,6 +1139,21 @@ class Bridge:
             self.messenger.send(parent if delivery_parent is None else delivery_parent, text, payload)
             self._mark_update_sent(payload)
 
+    def _prepare_response_profile(self, parent: int, stamp: int, message: dict) -> None:
+        """Дать удалённому шлюзу закрепить профиль до отправки статуса или запуска.
+
+        Локальный мост не имеет удалённых metadata и ничего не сохраняет.
+        Наследник использует только очищенное сообщение и свой маршрут.
+        """
+
+    def _response_annotation(self, parent: int, stamp: int) -> str:
+        """Вернуть подпись сохранённого запроса либо пустую строку для старого моста.
+
+        Метод вызывается при доставке текста и кадров прогресса; реализация
+        не должна выполнять сетевые вызовы на каждом кадре спиннера.
+        """
+        return ""
+
     def progress(
         self,
         parent: int,
@@ -1180,6 +1197,9 @@ class Bridge:
             text = f"{marker} {label}"
         else:
             text = f"`{frames[next_frame]}` {label}"
+        annotation = self._response_annotation(parent, stamp)
+        if annotation:
+            text += "\n" + annotation
         if message_ts is None:
             message_ts = self.messenger.send(delivery_parent, text, payload)
         else:
@@ -1253,21 +1273,28 @@ class Bridge:
         Повтор после частичного сбоя использует те же тексты/UUID и пропускает
         подтверждённые части, не вызывая модель. Старый ответ без format-marker
         сначала сверяется с историей; все ошибки оставляют durable draft.
+        Подпись запроса добавляется к каждой новой части и входит в её бюджет;
+        сохранённый план прежней версии отправляется без изменения тел.
         parts_json очищается только при итоговом commit ответа в _respond.
         """
+        annotation = self._response_annotation(parent, stamp)
+        prefix = annotation + "\n\n" if annotation else ""
         record = self.db.execute("SELECT parts_json FROM reply_text_plans WHERE parent=? AND incoming=?", (parent, stamp)).fetchone()
         if record is not None and record[0] is not None:
             parts = json.loads(record[0])
             if (not isinstance(parts, list) or not parts or any(not isinstance(part, str) or not part or utf16_length(part) > 4096 for part in parts)
-                    or "".join(parts) != draft):
+                    or ("".join(parts) != draft and not (
+                        prefix and all(part.startswith(prefix) for part in parts)
+                        and "".join(part.removeprefix(prefix) for part in parts) == draft
+                    ))):
                 raise RuntimeError("invalid_reply_text_plan")
         else:
-            if utf16_length(draft) <= 4096:
-                self.messenger.send(delivery_parent, draft, payload)
+            if utf16_length(prefix + draft) <= 4096:
+                self.messenger.send(delivery_parent, prefix + draft, payload)
                 return
             if record is None and self._legacy_reply_was_delivered(delivery_parent, stamp, draft, payload):
                 return
-            parts = list(split_messages(draft))
+            parts = [prefix + part for part in split_messages(draft, 4096 - utf16_length(prefix))]
             with self.db:
                 self.db.execute("INSERT INTO reply_text_plans(parent,incoming,parts_json) VALUES (?,?,?) "
                                 "ON CONFLICT(parent,incoming) DO UPDATE SET parts_json=excluded.parts_json",
@@ -1309,6 +1336,7 @@ class Bridge:
         task_succeeded = True
         cancelled = False
         if record is None:
+            self._prepare_response_profile(parent, stamp, message)
             try:
                 self.messenger.react(parent, stamp, "👀")
             except Exception as error:
@@ -1333,6 +1361,7 @@ class Bridge:
                     session = None
                 if any(item.get("stamp") == stamp for item in message.get("_thread_context", {}).get("material_errors", ())):
                     raise CodexTurnError("input_materials_unavailable")
+                self._prepare_response_profile(parent, stamp, message)
                 if self._is_owner_task(message):
                     draft, files = self._task(parent, stamp, message, delivery_parent=delivery_parent)
                 else:

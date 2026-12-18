@@ -20,6 +20,7 @@ os.environ.setdefault("WORKSHEET_MESSENGER_EMAIL", "user@example.test")
 
 from messenger_worksheets.cloud_gateway import CloudBridge
 from messenger_worksheets.bot_gateway import BotCloudBridge
+from messenger_worksheets.response_profile import strip_profile
 
 
 class GatewayFailureTest(unittest.TestCase):
@@ -40,6 +41,10 @@ class GatewayFailureTest(unittest.TestCase):
         Bridge.__init__(bridge, database, messenger, Path("/tmp/codex"))
         bridge._draft = Mock(return_value=("OK", "session"))
         bridge._task = Mock(return_value=("OK", ()))
+        if isinstance(bridge, CloudBridge):
+            bridge._worker_capabilities = Mock(return_value={
+                "model": "fixture-model", "reasoning_effort": "high", "mode": "local_user",
+            })
         return bridge
 
     def test_all_model_paths_finish_errors_and_advance_cursor(self):
@@ -66,7 +71,9 @@ class GatewayFailureTest(unittest.TestCase):
                         with patch.dict(os.environ, {"WORKSHEET_ALLOW_TASKS_FROM_ANY_PARTICIPANT": "true"}):
                             bridge._respond(0, 123, "prompt", {"text": text}, "old-session")
                         operation.assert_called_once()
-                        bridge.messenger.edit.assert_called_once_with(0, 777, "❌ Ошибка.")
+                        bridge.messenger.edit.assert_called_once()
+                        self.assertEqual(bridge.messenger.edit.call_args.args[:2], (0, 777))
+                        self.assertEqual(strip_profile(bridge.messenger.edit.call_args.args[2]), "❌ Ошибка.")
                         self.assertEqual(bridge.messenger.react.call_args.args, (0, 123, "💔"))
                         self.assertTrue(bridge.messenger.react.call_args.kwargs["replace"])
                         self.assertEqual(
@@ -101,7 +108,7 @@ class GatewayFailureTest(unittest.TestCase):
                 with patch(module + ".ThreadPoolExecutor", return_value=executor), \
                         patch.dict(os.environ, {"WORKSHEET_ALLOW_TASKS_FROM_ANY_PARTICIPANT": "true"}):
                     bridge._respond(0, 123, "prompt", {"text": "/task hello"}, None)
-                self.assertEqual(bridge.messenger.edit.call_args.args[2], "❌ Ошибка.")
+                self.assertEqual(strip_profile(bridge.messenger.edit.call_args.args[2]), "❌ Ошибка.")
                 self.assertEqual(bridge.db.execute("SELECT failed FROM replies").fetchone()[0], 1)
 
     def test_failure_reply_delivery_retry_does_not_repeat_model(self):

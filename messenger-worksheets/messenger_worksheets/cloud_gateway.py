@@ -6,6 +6,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -24,6 +25,7 @@ from .chat_commands import ChatCommandMixin, COMMAND_POLL_SECONDS
 from .codex_worker import MAX_RESULT_BYTES
 from .personal_messenger import CHAT, PersonalMessenger
 from .thread_workspace import ThreadScope
+from .response_profile import make_profile, profile_line
 
 
 FORMATS = {".png": "png", ".jpg": "jpeg", ".gif": "gif", ".webp": "webp"}
@@ -31,6 +33,84 @@ FORMATS = {".png": "png", ".jpg": "jpeg", ".gif": "gif", ".webp": "webp"}
 
 class CloudBridge(ChatCommandMixin, Bridge):
     uses_thread_context = True
+
+    def _profile_schema(self) -> None:
+        """Создать журнал профилей по исходному сообщению, не меняя прежние receipts.
+
+        В JSON сохраняются только проверенные model/effort/mode и тип
+        маршрута. Токены, пути, endpoint и prompt в эту таблицу не входят.
+        Таблица доступна только основному SQLite-потоку gateway.
+        """
+        if getattr(self, "_profile_schema_ready", False):
+            return
+        self.db.execute("""CREATE TABLE IF NOT EXISTS response_profiles (
+            parent INTEGER NOT NULL, incoming INTEGER NOT NULL,
+            profile_json TEXT NOT NULL, PRIMARY KEY(parent,incoming))""")
+        self._profile_schema_ready = True
+
+    def _prepare_response_profile(self, parent: int, stamp: int, message: dict, *, task: bool | None = None) -> None:
+        """Сохранить профиль маршрута до раннего подтверждения и после подготовки истории.
+
+        Полный архив иногда переводит обычный текст в файловую задачу;
+        в таком случае профиль уточняется до вызова модели. Defaults worker
+        читаются ограниченным трёхсекундным RPC только для нового маршрута.
+        Сбой metadata не прерывает обработку и не публикует исключение:
+        неизвестные поля явно отмечаются в подписи. Тот же маршрут не
+        перечитывает текущие /model и /effort при доставке или retry.
+        """
+        self._profile_schema()
+        row = self.db.execute(
+            "SELECT profile_json FROM response_profiles WHERE parent=? AND incoming=?", (parent, stamp),
+        ).fetchone()
+        candidate = message
+        if task is None and "_thread_context" not in message:
+            # Для раннего подтверждения достаточно сохранённого task-флага:
+            # исходники пока не читаются, сеть и хеширование файлов не нужны.
+            known_task = None
+            if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_context_threads'").fetchone():
+                known_task = self.db.execute(
+                    "SELECT 1 FROM thread_context_threads WHERE thread=? AND task>0 AND task<?",
+                    (parent or stamp, stamp),
+                ).fetchone()
+            candidate = {**message, "_thread_context": {"task": bool(known_task or message.get("media"))}}
+        selected_task = self._is_owner_task(candidate) if task is None else task
+        if row is not None and json.loads(row[0])["task"] == selected_task:
+            return
+        options = self._model_options(parent or stamp, selected_task)
+        if message.get("_request_mode") in {"plan", "review"}:
+            options["mode"] = message["_request_mode"]
+        try:
+            route = self._job_route(selected_task)
+            metadata = self._worker_capabilities(route.pop("endpoint"), **route, timeout=3)
+        except Exception:
+            metadata = {}
+        profile = make_profile(selected_task, options, metadata)
+        previous = self.db.execute(
+            "SELECT options_json FROM chat_jobs WHERE parent=? AND incoming=? AND task=?",
+            (parent, stamp, int(selected_task)),
+        ).fetchone()
+        if previous is not None:
+            # Повтор старого UUID не получает новые defaults и не меняет digest.
+            profile["options"] = json.loads(previous[0])
+        profile_line(profile)
+        with self.db:
+            self.db.execute(
+                "INSERT INTO response_profiles VALUES(?,?,?) ON CONFLICT(parent,incoming) "
+                "DO UPDATE SET profile_json=excluded.profile_json",
+                (parent, stamp, json.dumps(profile, ensure_ascii=False, sort_keys=True)),
+            )
+
+    def _response_annotation(self, parent: int, stamp: int) -> str:
+        """Прочитать неизменный профиль сообщения без сети и повторного выбора модели.
+
+        Для ответов прежних версий подпись не добавляется задним числом,
+        чтобы повтор под прежним payload не менял тело уже отправленного текста.
+        """
+        self._profile_schema()
+        row = self.db.execute(
+            "SELECT profile_json FROM response_profiles WHERE parent=? AND incoming=?", (parent, stamp),
+        ).fetchone()
+        return profile_line(json.loads(row[0])) if row is not None else ""
 
     @staticmethod
     def _worker_job_control(*args, **kwargs) -> dict:
@@ -262,14 +342,23 @@ class CloudBridge(ChatCommandMixin, Bridge):
         """
         tracked = hasattr(self, "db")
         if tracked:
-            options = self._model_options(parent or stamp, task)
-            if message.get("_request_mode") in {"plan", "review"}:
-                options["mode"] = message["_request_mode"]
+            self._prepare_response_profile(parent, stamp, message, task=task)
+            profile = json.loads(self.db.execute(
+                "SELECT profile_json FROM response_profiles WHERE parent=? AND incoming=?", (parent, stamp),
+            ).fetchone()[0])
+            options = profile["options"]
             options = self._begin_job(parent, stamp, self._job_identifier(parent, stamp), task, options)
+            # У старого UUID могли быть другие options. Именно закреплённые
+            # worker-опции идут и в RPC, и в подпись, без смены replay digest.
+            profile["options"] = options
+            with self.db:
+                self.db.execute("UPDATE response_profiles SET profile_json=? WHERE parent=? AND incoming=?",
+                                (json.dumps(profile, ensure_ascii=False, sort_keys=True), parent, stamp))
             message = {**message, "_model_options": options}
             self._control_active_thread = parent or stamp
         state, next_commands = "running", 0.0
         try:
+            self.progress(parent, stamp, delivery_parent, "Задача запущена …")
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix="worksheet-request") as executor:
                 future = executor.submit(
                     self.transfer, parent, stamp, message, task=task, session=session,
@@ -322,9 +411,6 @@ class CloudBridge(ChatCommandMixin, Bridge):
         Исключения: ValueError для неполного task route/невалидного файла/бюджета; CodexTurnError для HTTP/connection; binascii.Error и ошибки progress/RPC/ФС.
         Побочные эффекты: Запускает task RPC в thread, обновляет progress, декодирует файлы во временный out и вызывает _preserve_files.
         Безопасность: Task route задаётся полной URL+token парой; basename/control chars/base64 и общий MAX_RESULT_BYTES проверяются до сохранения."""
-        self.progress(
-            parent, stamp, delivery_parent, "Задача запущена …",
-        )
         task_url = os.environ.get("WORKSHEET_TASK_WORKER_URL")
         task_token = os.environ.get("WORKSHEET_TASK_WORKER_TRANSPORT_TOKEN")
         task_ca = os.environ.get("WORKSHEET_TASK_WORKER_CA")

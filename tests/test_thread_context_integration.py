@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from messenger_codex.bridge import Bridge, CodexTurnError, Messenger
+from messenger_worksheets.response_profile import make_profile, profile_line
 
 
 class ContextBridge(Bridge):
@@ -85,6 +86,19 @@ class ThreadContextIntegrationTest(unittest.TestCase):
             {"role": "user", "text": "Исходный запрос\n"},
             {"role": "assistant", "text": "<html>/* сохранить код */</html>"},
         ])
+
+    def test_bootstrap_strips_model_profiles_and_excludes_annotated_service_status(self):
+        """Техническая подпись не попадает в историю, а содержимое ответа сохраняется."""
+        line = profile_line(make_profile(True, {"model": "test-model", "reasoning_effort": "high"}, {"mode": "sandbox_admin"}))
+        self.messenger.context_messages.return_value = [
+            (100, {"text": "Исходный запрос", "author_guid": "human"}),
+            (110, {"text": "`|` Задача выполняется …\n" + line, "author_guid": "service"}),
+            (120, {"text": line + "\n\nПолезный ответ\n# сохранить код", "author_guid": "service"}),
+            (130, {"text": "✅ Готово.\n" + line, "author_guid": "service"}),
+        ]
+        result = self.bridge._prepare_thread_context(100, 200, {"text": "Продолжить"})
+        self.assertEqual([item["text"] for item in result["_thread_context"]["messages"]],
+                         ["Исходный запрос", "Полезный ответ\n# сохранить код"])
 
     def test_reset_does_not_bootstrap_old_thread(self):
         """Сброс исключает старую историю и task-признак; следующий запрос начинается с пустого контекста."""
