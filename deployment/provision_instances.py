@@ -17,7 +17,8 @@ import tomllib
 import uuid
 
 from messenger_worksheets.instance_config import (
-    InstanceSpec, build_registry, parse_instances, render_gateway_unit, validate_registry,
+    MAX_REGISTRY_BYTES, InstanceSpec, build_registry, parse_instances,
+    render_gateway_unit, serialize_registry, validate_registry,
 )
 
 
@@ -218,10 +219,10 @@ def read_registry(path: Path) -> dict | None:
         return None
     with os.fdopen(descriptor, "rb") as stream:
         metadata = os.fstat(stream.fileno())
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size > 1024 * 1024:
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size > MAX_REGISTRY_BYTES:
             raise ValueError("invalid instance registry file")
-        data = stream.read(1024 * 1024 + 1)
-    if len(data) > 1024 * 1024:
+        data = stream.read(MAX_REGISTRY_BYTES + 1)
+    if len(data) > MAX_REGISTRY_BYTES:
         raise ValueError("instance registry exceeds size limit")
     return validate_registry(json.loads(data))
 
@@ -277,8 +278,7 @@ def write_registry(path: Path, registry: dict) -> None:
     Файл имеет права root:root 0600. Пока env или units не записаны успешно,
     вызывающий код не выполняет этот шаг и прежний реестр остаётся на месте.
     """
-    checked = validate_registry(registry)
-    atomic_text(path, json.dumps(checked, ensure_ascii=False, indent=2) + "\n", 0o600)
+    atomic_text(path, serialize_registry(registry), 0o600)
 
 
 def transport_token(existing: dict[str, str], fallback: dict[str, str], used: list[str]) -> str:
@@ -391,6 +391,9 @@ def build_plan(
         raise ValueError("invalid Messenger OAuth")
     bot = validate_bot(config, specs)
     registry = build_registry(specs, resolved, previous_registry)
+    # Размер проверяется до первой записи env/unit, чтобы созданный реестр
+    # затем мог прочитать административный менеджер с тем же лимитом.
+    serialize_registry(registry)
     previous_chats = {row["name"]: row["chat_id"] for row in previous_registry["instances"]} if previous_registry is not None else {}
     for spec in specs:
         old_chat = existing.get(spec.env_name, {}).get("WORKSHEET_MESSENGER_CHAT_ID") or previous_chats.get(spec.name)

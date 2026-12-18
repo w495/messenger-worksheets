@@ -59,6 +59,22 @@ class RegistryReadTest(unittest.TestCase):
             self.assertEqual(manager.read_registry(), registry())
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
+    def test_reads_more_than_sixteen_instances_with_file_security_checks(self):
+        """Прочитать 64 экземпляра через штатную проверку защищённого реестра.
+
+        Используется настоящий временный файл. Подменён только UID,
+        поэтому проверки размера, прав, inode и изменения файла работают.
+        """
+        rows = [
+            {"name": f"instance-{index}", "mode": "codex",
+             "chat_id": f"0/0/11111111-1111-4111-8111-{index:012x}"}
+            for index in range(64)
+        ]
+        value = {"version": 1, "instances": rows, "retired": []}
+        self.path.write_text(json.dumps(value))
+        with self.metadata_owner():
+            self.assertEqual(manager.read_registry(self.path), value)
+
     def test_rejects_non_root_owner_and_group_writable_file(self):
         """Не использовать конфигурацию, которую может заменить обычный пользователь."""
         with self.metadata_owner(owner=1001), self.assertRaises(ValueError):

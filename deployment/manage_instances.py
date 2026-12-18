@@ -11,7 +11,9 @@ import stat
 import subprocess
 import sys
 
-from messenger_worksheets.instance_config import validate_registry, workers_for_registry
+from messenger_worksheets.instance_config import (
+    MAX_REGISTRY_BYTES, validate_registry, workers_for_registry,
+)
 
 
 CONFIG_DIRECTORY = Path("/etc/messenger-worksheets")
@@ -21,7 +23,6 @@ APP_DIRECTORY = Path("/opt/messenger-worksheets/app")
 ADMIN_DIRECTORY = Path("/opt/messenger-worksheets/admin")
 SYSTEMCTL = "/usr/bin/systemctl"
 SYSTEMD_ANALYZE = "/usr/bin/systemd-analyze"
-MAX_REGISTRY_BYTES = 1024 * 1024
 OPERATIONS = ("status", "start", "stop", "restart", "enable", "check", "verify", "legacy-layout")
 
 

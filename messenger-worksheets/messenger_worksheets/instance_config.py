@@ -9,11 +9,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import re
 import uuid
 
 
-MAX_INSTANCES = 16
+MAX_REGISTRY_BYTES = 1024 * 1024
 MAX_RETIRED = 4096
 NAME_PATTERN = re.compile(r"[a-z][a-z0-9-]{0,31}\Z", re.ASCII)
 MODES = frozenset({"api", "codex"})
@@ -104,7 +105,7 @@ class InstanceSpec:
 
 
 def parse_instances(config: dict) -> tuple[InstanceSpec, ...]:
-    """Проверить от одного до шестнадцати экземпляров и прежние короткие записи.
+    """Проверить непустой набор экземпляров и прежние короткие записи.
 
     Поле ``instances`` — словарь имён и объектов только с ``mode`` и
     ``invite``. Новому имени нужен явный режим. Для совместимости запись
@@ -119,8 +120,8 @@ def parse_instances(config: dict) -> tuple[InstanceSpec, ...]:
     if not isinstance(config, dict):
         raise ValueError("invalid instance configuration")
     entries = config.get("instances")
-    if not isinstance(entries, dict) or not 1 <= len(entries) <= MAX_INSTANCES:
-        raise ValueError("instance configuration must contain 1..16 instances")
+    if not isinstance(entries, dict) or not entries:
+        raise ValueError("instance configuration must contain at least one instance")
     result, names = [], set()
     for configured_name, fields in entries.items():
         if (not isinstance(fields, dict) or "invite" not in fields
@@ -214,7 +215,7 @@ def validate_registry(value: object) -> dict:
             or type(value["version"]) is not int or value["version"] != 1):
         raise ValueError("invalid instance registry")
     entries, retired = value["instances"], value["retired"]
-    if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_INSTANCES:
+    if not isinstance(entries, list) or not entries:
         raise ValueError("invalid registry instance count")
     if not isinstance(retired, list) or len(retired) > MAX_RETIRED:
         raise ValueError("invalid registry retired list")
@@ -239,6 +240,20 @@ def validate_registry(value: object) -> dict:
     return {"version": 1, "instances": normalized, "retired": retired_names}
 
 
+def serialize_registry(value: object) -> str:
+    """Подготовить реестр к записи в пределах лимита его безопасного чтения.
+
+    Проверяет схему и размер итогового UTF-8 JSON, включая завершающий
+    перевод строки. Число экземпляров отдельно не ограничивает. При
+    превышении одного МиБ вызывает ``ValueError`` до записи deployment;
+    файловую систему не читает и не изменяет.
+    """
+    text = json.dumps(validate_registry(value), ensure_ascii=False, indent=2) + "\n"
+    if len(text.encode("utf-8")) > MAX_REGISTRY_BYTES:
+        raise ValueError("instance registry exceeds size limit")
+    return text
+
+
 def build_registry(
     specs: tuple[InstanceSpec, ...], resolved: dict[str, str], previous: dict | None = None,
 ) -> dict:
@@ -250,7 +265,7 @@ def build_registry(
     вновь используемые. Повторный chat ID отклоняется до записи deployment.
     Исходные объекты не изменяются; данные приглашений не копируются.
     """
-    if (not isinstance(specs, (tuple, list)) or not 1 <= len(specs) <= MAX_INSTANCES
+    if (not isinstance(specs, (tuple, list)) or not specs
             or not all(isinstance(spec, InstanceSpec) for spec in specs)
             or not isinstance(resolved, dict)):
         raise ValueError("invalid resolved instance configuration")

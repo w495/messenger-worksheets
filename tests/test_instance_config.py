@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import copy
 from dataclasses import FrozenInstanceError
+import json
 import unittest
+from unittest.mock import patch
+
+from messenger_worksheets import instance_config
 
 from messenger_worksheets.instance_config import (
     API_WORKER, CODEX_WORKER, InstanceSpec, build_registry, parse_instances,
-    render_gateway_unit, validate_registry, workers_for_registry,
+    render_gateway_unit, serialize_registry, validate_registry, workers_for_registry,
 )
 
 
@@ -121,15 +125,62 @@ class InstanceConfigTest(unittest.TestCase):
         with self.assertRaises(FrozenInstanceError):
             spec.mode = "api"
 
-    def test_invalid_instance_counts_and_normalization_collision(self):
-        """Отклонять пустую конфигурацию, переполнение и совпадение нормализованных имён."""
-        for entries in ({}, [], None, {f"instance-{index}": {"mode": "codex", "invite": INVITE} for index in range(17)}):
+    def test_empty_invalid_instances_and_normalization_collision(self):
+        """Отклонять пустую конфигурацию, неверный тип и совпадение нормализованных имён."""
+        for entries in ({}, [], None, False, "main"):
             with self.subTest(entries_type=type(entries)), self.assertRaises(ValueError):
                 parse_instances(self.config(entries))
         with self.assertRaises(ValueError):
             parse_instances(self.config({"local_user": {"invite": INVITE}, "sandbox-admin": {"mode": "codex", "invite": INVITE}}))
-        maximum = {f"instance-{index}": {"mode": "codex", "invite": INVITE} for index in range(16)}
-        self.assertEqual(len(parse_instances(self.config(maximum))), 16)
+
+    def test_instance_count_has_no_fixed_upper_bound(self):
+        """Принимать больше 16 экземпляров на всех этапах проверки схемы.
+
+        Наборы из 17, 64 и 1024 записей проходят разбор конфигурации,
+        построение и проверку реестра без сети и создания служб. Для
+        каждого экземпляра задан отдельный канонический chat ID.
+        """
+        for count in (17, 64, 1024):
+            with self.subTest(count=count):
+                entries = {
+                    f"instance-{index}": {"mode": "codex", "invite": INVITE}
+                    for index in range(count)
+                }
+                specs = parse_instances(self.config(entries))
+                resolved = {
+                    spec.name: f"0/0/11111111-1111-4111-8111-{index:012x}"
+                    for index, spec in enumerate(specs)
+                }
+                for sequence in (specs, list(specs)):
+                    result = build_registry(sequence, resolved)
+                    self.assertEqual(len(result["instances"]), count)
+                    self.assertEqual(validate_registry(result), result)
+                self.assertEqual(len(specs), count)
+
+    def test_empty_or_invalid_registry_and_specs_are_rejected(self):
+        """Не разрешать ноль экземпляров или неверные типы после снятия верхнего предела."""
+        for entries in ([], {}, (), None, False, "main"):
+            with self.subTest(registry_type=type(entries)), self.assertRaises(ValueError):
+                validate_registry(self.registry(entries))
+        for specs in ((), [], {}, None, False, "main", [object()]):
+            with self.subTest(specs_type=type(specs)), self.assertRaises(ValueError):
+                build_registry(specs, {})
+
+    def test_serialized_registry_obeys_exact_reader_size_limit(self):
+        """Разрешать точную границу UTF-8 JSON и отклонять превышение до записи.
+
+        Лимит размера подменён длиной небольшой синтетической записи:
+        тест не создаёт большой файл и не ограничивает число экземпляров.
+        """
+        value = self.registry([{"name": "main", "mode": "codex", "chat_id": CHAT_A}])
+        text = serialize_registry(value)
+        self.assertEqual(json.loads(text), value)
+        self.assertTrue(text.endswith("\n"))
+        with patch.object(instance_config, "MAX_REGISTRY_BYTES", len(text.encode("utf-8"))):
+            self.assertEqual(serialize_registry(value), text)
+        with patch.object(instance_config, "MAX_REGISTRY_BYTES", len(text.encode("utf-8")) - 1):
+            with self.assertRaisesRegex(ValueError, "exceeds size limit"):
+                serialize_registry(value)
 
     def test_resolved_chats_must_be_complete_unique_and_canonical(self):
         """Не запустить двух читателей одного чата и не потерять часть resolve-результатов."""

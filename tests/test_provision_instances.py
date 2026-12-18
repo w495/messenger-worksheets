@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from deployment import provision_instances as provision
+from messenger_worksheets import instance_config
 
 
 CHAT_A = "0/0/11111111-1111-4111-8111-111111111111"
@@ -87,6 +88,34 @@ class ProvisionInstancesTest(unittest.TestCase):
                 self.assertEqual(plan["envs"]["gateway-alpha.env"]["WORKSHEET_MESSENGER_CHAT_ID"], CHAT_A)
                 self.assertEqual(plan["envs"]["gateway-beta.env"]["WORKSHEET_MESSENGER_CHAT_ID"], CHAT_B)
                 self.assertEqual(len(plan["units"]), 2)
+
+    def test_more_than_sixteen_instances_get_independent_deployment_files(self):
+        """Подготовить 17 и 64 экземпляра обоих режимов без создания служб.
+
+        Проверяет полный план установки: каждому чату соответствуют
+        отдельные unit и env, а все экземпляры входят в итоговый реестр.
+        Сеть и файловая система рабочего сервера не используются.
+        """
+        for count in (17, 64):
+            with self.subTest(count=count):
+                entries = {
+                    f"instance-{index}": {
+                        "mode": "api" if index % 2 else "codex", "invite": "fixture",
+                    }
+                    for index in range(count)
+                }
+                resolved = {
+                    name: f"0/0/11111111-1111-4111-8111-{index:012x}"
+                    for index, name in enumerate(entries)
+                }
+                plan = self.plan(entries, resolved)
+                self.assertEqual(len(plan["units"]), count)
+                self.assertEqual(len(plan["registry"]["instances"]), count)
+                for name, fields in entries.items():
+                    gateway = plan["envs"][f"gateway-{name}.env"]
+                    self.assertEqual(gateway["WORKSHEET_MESSENGER_CHAT_ID"], resolved[name])
+                    self.assertEqual(gateway["WORKSHEET_INSTANCE_MODE"], fields["mode"])
+                    self.assertIn(f"worksheet-gateway-{name}.service", plan["units"])
 
     def test_existing_models_efforts_and_transport_tokens_are_preserved(self):
         """Повторная установка не возвращает модели к старым defaults и не ротирует ключи."""
@@ -261,6 +290,26 @@ class ProvisionInstancesTest(unittest.TestCase):
                 env.assert_not_called()
                 unit.assert_not_called()
                 registry.assert_not_called()
+
+    def test_registry_size_failure_prevents_all_deployment_writes(self):
+        """Отклонить слишком большой реестр до изменения env, unit и прежнего JSON."""
+        config = self.config({"main": {"mode": "codex", "invite": "fixture"}})
+        existing = self.existing()
+        messenger = Mock()
+        messenger.resolve_invite.return_value = {"found": True, "chat": {"chat_id": CHAT_A}}
+        with patch.object(instance_config, "MAX_REGISTRY_BYTES", 1), \
+                patch.object(provision, "read_optional_env", side_effect=lambda path: existing.get(path.name, {})), \
+                patch.object(provision, "read_registry", return_value=None), \
+                patch.object(provision, "native_codex", return_value="/fixed/codex"), \
+                patch("messenger_user_client.MessengerUserClient", return_value=messenger), \
+                patch.object(provision, "write_env") as env, \
+                patch.object(provision, "write_unit") as unit, \
+                patch.object(provision, "write_registry") as registry:
+            with self.assertRaisesRegex(ValueError, "exceeds size limit"):
+                provision.provision(config)
+        env.assert_not_called()
+        unit.assert_not_called()
+        registry.assert_not_called()
 
     def test_first_migration_tracks_old_pollers_as_retired(self):
         """Без старого registry прежние fixed gateway всё равно учитываются при переименовании."""
