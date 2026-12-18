@@ -189,7 +189,13 @@ class RpcFailuresTest(unittest.TestCase):
                 except HTTPError as error:
                     response = error
                 with response:
-                    return response.status, json.loads(response.read())
+                    result = response.status, json.loads(response.read())
+                # TCP-клиент может прочитать ответ раньше, чем серверный поток
+                # завершит finally. Следующий POST здесь последовательный:
+                # отдельно проверяем освобождение slot, не ослабляя HTTP-assert.
+                self.assertTrue(server.job_slots.acquire(timeout=2), "worker slot was not released")
+                server.job_slots.release()
+                return result
             try:
                 body = self.body()
                 self.assertEqual(post(body, "wrong")[0], 401)
