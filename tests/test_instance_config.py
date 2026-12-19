@@ -5,13 +5,14 @@ from __future__ import annotations
 import copy
 from dataclasses import FrozenInstanceError
 import json
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 from messenger_worksheets import instance_config
 
 from messenger_worksheets.instance_config import (
-    API_WORKER, CODEX_WORKER, InstanceSpec, build_registry, parse_instances,
+    API_WORKER, CODEX_WORKER, SKILLS_ROOT, InstanceSpec, build_registry, parse_instances,
     render_gateway_unit, serialize_registry, validate_registry, workers_for_registry,
 )
 
@@ -256,6 +257,29 @@ class InstanceConfigTest(unittest.TestCase):
                     self.assertIn(directive + "\n", unit)
                 self.assertIn(CODEX_WORKER, unit)
                 self.assertNotIn("Conflicts=", unit)
+
+    def test_gateway_skill_storage_keeps_single_state_directory(self):
+        """Общий реестр доступен gateway для записи без второго STATE_DIRECTORY."""
+        for mode in ("api", "codex"):
+            spec = InstanceSpec("main", mode, INVITE)
+            unit = render_gateway_unit(spec)
+            with self.subTest(mode=mode):
+                self.assertIn(f"ReadWritePaths={SKILLS_ROOT}\n", unit)
+                self.assertEqual(
+                    [line for line in unit.splitlines() if line.startswith("StateDirectory=")],
+                    [f"StateDirectory={spec.state_name}"],
+                )
+        deployment = Path(__file__).resolve().parents[1] / "deployment"
+        bootstrap = (deployment / "worksheet-gateway.service").read_text()
+        self.assertIn("ProtectSystem=strict\n", bootstrap)
+        self.assertIn(f"ReadWritePaths={SKILLS_ROOT}\n", bootstrap)
+        self.assertEqual(
+            [line for line in bootstrap.splitlines() if line.startswith("StateDirectory=")],
+            ["StateDirectory=messenger-worksheets-gateway"],
+        )
+        for path in deployment.glob("worksheet-worker*.service"):
+            with self.subTest(worker=path.name):
+                self.assertNotIn(SKILLS_ROOT, path.read_text())
 
 
 if __name__ == "__main__":

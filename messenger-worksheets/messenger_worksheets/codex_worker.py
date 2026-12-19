@@ -30,10 +30,12 @@ from .model_http import JobCleanupFailed, check_cancellation, communicate_job, p
 from .request_options import validate_options, effective_settings, option_instructions, command_options
 from .thread_workspace import ThreadScope, ThreadWorkspace
 from .worksheet import CHAT_TIMEOUT_ENV, TASK_TIMEOUT_ENV, execution_timeout
+from .skill_runtime import MAX_SKILL_BYTES, decode_skills, skill_guidance, materialize_skills, text_skills
 
 
 MAX_HISTORY_BYTES = 50 * 1024 * 1024
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_INPUT_BYTES = ((MAX_IMAGE_BYTES + MAX_HISTORY_BYTES + MAX_SKILL_BYTES + 2) // 3) * 4 + 512 * 1024
 MAX_RESULT_BYTES = 50 * 1024 * 1024
 IMAGE_TYPES = {"jpeg": ".jpg", "png": ".png", "gif": ".gif", "webp": ".webp"}
 MODEL_KEY = "WORKSHEET_CODEX_API_KEY"
@@ -90,6 +92,7 @@ class Request:
     options: dict[str, str] = field(default_factory=dict)
     thread: ThreadScope | None = None
     material_errors: tuple[dict, ...] = ()
+    skills: tuple[dict, ...] = ()
 
     @classmethod
     def decode(cls, value: object) -> Request:
@@ -100,7 +103,7 @@ class Request:
         Исключения: ValueError для полей/типов/UUID/пустого job/лимита; binascii.Error для невалидного base64.
         Побочные эффекты: Декодирует изображения в память; входной объект не изменяет.
         Безопасность: Четыре image-формата до 20 MiB, контекст до 64 KiB и 21 сообщения, history_files до 50 MiB и 32 безопасных имён. Gateway-контекст исключает resume session; options проходят allowlist."""
-        if not isinstance(value, dict) or not {"text", "task", "session", "images"} <= value.keys() or not value.keys() <= {"text", "task", "session", "images", "context", "history_files", "options", "thread", "material_errors"}:
+        if not isinstance(value, dict) or not {"text", "task", "session", "images"} <= value.keys() or not value.keys() <= {"text", "task", "session", "images", "context", "history_files", "options", "thread", "material_errors", "skills"}:
             raise ValueError("invalid input fields")
         text, task, session, images = (value[key] for key in ("text", "task", "session", "images"))
         if not isinstance(text, str) or len(text) > 8000 or type(task) is not bool:
@@ -170,7 +173,12 @@ class Request:
                     or type(error["attempts"]) is not int or not 0 <= error["attempts"] <= 3
                     or not isinstance(error["code"], str) or not re.fullmatch(r"[a-z_]{1,64}", error["code"])):
                 raise ValueError("invalid material error entry")
-        return cls(text, task, session, tuple(attachments), tuple(dict(x) for x in context), tuple(files), validate_options(value.get("options")), thread, tuple(dict(x) for x in material_errors))
+        skills = decode_skills(value.get("skills", []))
+        if skills:
+            session = None
+            if not task:
+                text_skills(skills)
+        return cls(text, task, session, tuple(attachments), tuple(dict(x) for x in context), tuple(files), validate_options(value.get("options")), thread, tuple(dict(x) for x in material_errors), skills)
 
 
 def command(
@@ -458,7 +466,7 @@ def execute_direct_response(request: Request, state_dir: Path, job_id: str | Non
             session = str(uuid.uuid4())
         history = _validate_direct_history(json.loads(record[0])) if record is not None else []
     content: list[dict[str, str]] = [
-        {"type": "input_text", "text": context_prompt(request, None) if request.context or request.history_files else _direct_transcript(history, request.text)},
+        {"type": "input_text", "text": context_prompt(request, None) if request.context or request.history_files or request.skills else _direct_transcript(history, request.text)},
     ]
     for suffix, data in request.images:
         media_type = "image/jpeg" if suffix == ".jpg" else f"image/{suffix.removeprefix('.')}"
@@ -632,6 +640,9 @@ def context_prompt(
     путь к input/history; имена исходных файлов остаются данными JSON.
     """
     sections = []
+    if request.skills:
+        skill_directory = output.parent / "input" / "skills" if request.task and output is not None else None
+        sections.append(skill_guidance(request.skills, skill_directory))
     if request.material_errors:
         sections.append(
             "Некоторые прежние вложения не удалось загрузить. Это сведения шлюза о "
@@ -693,7 +704,7 @@ def execute(request: Request, state_dir: Path, job_id: str | None = None) -> dic
     Исключения: KeyError/ValueError конфигурации; OSError/TimeoutExpired процесса и ФС; CodexExecutionError при nonzero exit; ошибки direct режима.
     Побочные эффекты: Создаёт chat workspace или временный task job/input/out, пишет images, запускает Codex/direct API и читает результаты.
     Безопасность: Messenger credentials не передаются; env allowlist зависит от provider, task files берутся только из проверенного out."""
-    if request.context or request.history_files:
+    if request.context or request.history_files or request.skills:
         request = replace(request, session=None)
     if os.environ.get("WORKSHEET_CODEX_PROVIDER") == "responses_direct":
         return execute_direct_response(request, state_dir, job_id)
@@ -703,6 +714,8 @@ def execute(request: Request, state_dir: Path, job_id: str | None = None) -> dic
     chat_workspace = state_dir / "chat"
     chat_workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
     with job_directories(request, state_dir, job_id) as (job, inbound, output):
+        if request.skills and request.task:
+            materialize_skills(request.skills, inbound)
         images = []
         for index, (suffix, data) in enumerate(request.images, 1):
             path = inbound / f"attachment-{index}{suffix}"
@@ -791,9 +804,10 @@ def main() -> None:
     Результат: Ничего; пишет один JSON result в stdout.
     Исключения: ValueError для stdin сверх лимита/невалидного job; JSONDecodeError; исключения execute.
     Побочные эффекты: Устанавливает umask 077, читает ограниченный stdin, выполняет job и печатает JSON.
-    Безопасность: Читает не более base64 image budget+64 KiB и не выводит API key/окружение."""
+    Безопасность: Общий с RPC лимит включает base64 изображений, истории и
+        навыков с ограниченным служебным запасом; API key не выводится."""
     os.umask(0o077)
-    limit = ((MAX_IMAGE_BYTES + MAX_HISTORY_BYTES + 2) // 3) * 4 + 512 * 1024
+    limit = MAX_INPUT_BYTES
     data = sys.stdin.buffer.read(limit + 1)
     if len(data) > limit:
         raise ValueError("job payload is too large")

@@ -47,6 +47,7 @@ app_target=${install_root}/app
 venv_target=${install_root}/venv
 config_target=/etc/messenger-worksheets
 unit_target=/etc/systemd/system
+skills_root=/var/lib/messenger-worksheets-skills
 
 # Проверяем комплект поставки до создания пользователей и записи файлов.
 for required in \
@@ -116,6 +117,15 @@ for account in \
       --no-create-home --shell /usr/sbin/nologin "${account}"
   fi
 done
+
+# Общий реестр навыков закрыт от worker и других пользователей.
+# Существующая ссылка не должна перенаправить root-установку.
+if [ -L "${skills_root}" ]; then
+  printf '%s\n' 'Каталог навыков не может быть ссылкой.' >&2
+  exit 1
+fi
+install -d -m 0700 -o worksheet-gateway -g worksheet-gateway \
+  "${skills_root}"
 
 # Приложение устанавливается вместе с пользовательским клиентом.
 # Runtime-пользователи читают исходники, но не могут подменить код.
@@ -197,6 +207,7 @@ transport_token=$(openssl rand -hex 32)
   printf 'WORKSHEET_CODEX_API_KEY=%s\n' "${openai_key}"
 } > "${worker_tmp}"
 {
+  printf 'WORKSHEET_SKILLS_ROOT=%s\n' "${skills_root}"
   printf 'WORKSHEET_MESSENGER_BACKEND=cleanroom\n'
   printf 'WORKSHEET_MESSENGER_TOKEN=%s\n' "${messenger_oauth}"
   printf 'WORKSHEET_CODEX_WORKER_URL=%s/v1/codex-worksheet-jobs\n' \

@@ -21,6 +21,7 @@ MODES = frozenset({"api", "codex"})
 RESERVED_NAMES = frozenset({"bot", "local-user"})
 API_WORKER = "worksheet-worker.service"
 CODEX_WORKER = "worksheet-worker-sandbox-admin.service"
+SKILLS_ROOT = "/var/lib/messenger-worksheets-skills"
 
 
 def _name(value: object) -> str:
@@ -191,6 +192,7 @@ def render_gateway_unit(spec: InstanceSpec) -> str:
         "ProtectKernelModules=yes\n"
         "ProtectKernelTunables=yes\n"
         "ProtectSystem=strict\n"
+        f"ReadWritePaths={SKILLS_ROOT}\n"
         "LockPersonality=yes\n"
         "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n"
         "RestrictRealtime=yes\n"

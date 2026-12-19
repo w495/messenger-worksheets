@@ -26,12 +26,14 @@ from .codex_worker import MAX_RESULT_BYTES
 from .personal_messenger import CHAT, PersonalMessenger
 from .thread_workspace import ThreadScope
 from .response_profile import make_profile, profile_line
+from .skill_commands import SkillCommandMixin
+from .skill_runtime import decode_skills, text_skills
 
 
 FORMATS = {".png": "png", ".jpg": "jpeg", ".gif": "gif", ".webp": "webp"}
 
 
-class CloudBridge(ChatCommandMixin, Bridge):
+class CloudBridge(SkillCommandMixin, ChatCommandMixin, Bridge):
     uses_thread_context = True
 
     def _profile_schema(self) -> None:
@@ -59,6 +61,7 @@ class CloudBridge(ChatCommandMixin, Bridge):
         неизвестные поля явно отмечаются в подписи. Тот же маршрут не
         перечитывает текущие /model и /effort при доставке или retry.
         """
+        self._prepare_skill_snapshot(parent, stamp, message)
         self._profile_schema()
         row = self.db.execute(
             "SELECT profile_json FROM response_profiles WHERE parent=? AND incoming=?", (parent, stamp),
@@ -303,6 +306,8 @@ class CloudBridge(ChatCommandMixin, Bridge):
                     job["history_files"] = self._history_files(snapshot) if task else []
             if message.get("_model_options"):
                 job["options"] = dict(message["_model_options"])
+            if message.get("_skills"):
+                job["skills"] = message["_skills"]
             identifier = self._job_identifier(parent, stamp)
             result = submit(
                 worker_url or os.environ["WORKSHEET_CODEX_WORKER_URL"],
@@ -357,6 +362,18 @@ class CloudBridge(ChatCommandMixin, Bridge):
         tracked = hasattr(self, "db")
         if tracked:
             self._prepare_response_profile(parent, stamp, message, task=task)
+        if message.get("_skill_error"):
+            raise CodexTurnError("skill_configuration_failed")
+        if not task and message.get("_skills"):
+            try:
+                packages = decode_skills(message["_skills"])
+            except ValueError:
+                raise CodexTurnError("skill_configuration_failed") from None
+            try:
+                text_skills(packages)
+            except ValueError:
+                raise CodexTurnError("skill_requires_task") from None
+        if tracked:
             profile = json.loads(self.db.execute(
                 "SELECT profile_json FROM response_profiles WHERE parent=? AND incoming=?", (parent, stamp),
             ).fetchone()[0])
@@ -458,7 +475,7 @@ class CloudBridge(ChatCommandMixin, Bridge):
                 with (output / name).open("xb") as stream:
                     stream.write(content)
                 remaining -= len(content)
-            return result["text"], self._preserve_files(output)
+            return self._register_created_skill(parent, stamp, message, result["text"], self._preserve_files(output))
 
 
 def main() -> None:

@@ -27,6 +27,7 @@ config=/etc/messenger-worksheets
 account=worksheet-chat-admin
 account_home=/var/lib/messenger-worksheets-chat-admin
 package=${repo_root}/messenger-worksheets
+skills_root=/var/lib/messenger-worksheets-skills
 
 # Домашний каталог административного worker недоступен другим UID.
 if ! id -u "${account}" > /dev/null 2>&1; then
@@ -34,6 +35,15 @@ if ! id -u "${account}" > /dev/null 2>&1; then
     --no-create-home --shell /usr/sbin/nologin "${account}"
 fi
 install -d -m 0700 -o "${account}" -g "${account}" "${account_home}"
+
+# Общий реестр навыков закрыт от worker и других пользователей.
+# Существующая ссылка не должна перенаправить root-установку.
+if [ -L "${skills_root}" ]; then
+  printf '%s\n' 'Каталог навыков не может быть ссылкой.' >&2
+  exit 1
+fi
+install -d -m 0700 -o worksheet-gateway -g worksheet-gateway \
+  "${skills_root}"
 
 # У каждого профиля собственные CA, сертификат и приватный ключ.
 # Генератор создаёт недостающие наборы без копирования ключей
@@ -81,7 +91,7 @@ for module in bot_api bot_gateway codex_rpc codex_worker model_http \
   model_cards model_catalog model_presentation text_messages \
   instance_config \
   personal_messenger worksheet thread_context thread_workspace \
-  chat_commands \
+  chat_commands skill_store skill_runtime skill_commands \
   request_options response_profile process_supervisor cloud_gateway; do
   install -m 0644 -o root -g root \
     "${package}/messenger_worksheets/${module}.py" \

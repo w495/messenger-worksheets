@@ -17,7 +17,7 @@ import tomllib
 import uuid
 
 from messenger_worksheets.instance_config import (
-    MAX_REGISTRY_BYTES, InstanceSpec, build_registry, parse_instances,
+    MAX_REGISTRY_BYTES, SKILLS_ROOT, InstanceSpec, build_registry, parse_instances,
     render_gateway_unit, serialize_registry, validate_registry,
 )
 
@@ -312,6 +312,7 @@ def worker_profile(
     весь результат проверяется до записи.
     """
     values = dict(existing)
+    values.pop("WORKSHEET_SKILLS_ROOT", None)
     values.setdefault("WORKSHEET_CODEX_MODEL", model)
     values.setdefault("WORKSHEET_CODEX_REASONING_EFFORT", effort)
     if (not isinstance(values["WORKSHEET_CODEX_MODEL"], str)
@@ -426,6 +427,7 @@ def build_plan(
             model="gpt-5.3-codex", effort="high", port="8443", directory="worker",
         )
     common = {
+        "WORKSHEET_SKILLS_ROOT": SKILLS_ROOT,
         "WORKSHEET_MESSENGER_BACKEND": "cleanroom",
         "WORKSHEET_MESSENGER_TOKEN": messenger_token,
         "WORKSHEET_MESSENGER_EMAIL": expected_email.strip().casefold(),

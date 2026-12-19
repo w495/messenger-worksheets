@@ -139,6 +139,12 @@ def model_failure(error: Exception) -> tuple[str, str]:
         text = "Время выполнения запроса истекло. Готовый результат не получен."
     elif reason == "input_materials_unavailable":
         text = "Не удалось скачать или сохранить вложения этого сообщения. Обработка остановлена до обращения к модели, чтобы не потерять материалы. Попробуйте отправить вложение ещё раз."
+    elif reason == "skill_requires_task":
+        text = "Подключённые навыки содержат ресурсы или превышают лимит текста обычного ответа. Отправьте запрос с /task, чтобы использовать их с инструментами; обычный ответ не запускает скрипты."
+    elif reason == "skill_invalid_package":
+        text = "Созданный навык не прошёл проверку ZIP-пакета или имени. В библиотеку он не добавлен. Уточните требования и повторите /skill create."
+    elif reason == "skill_configuration_failed":
+        text = "Не удалось подготовить закреплённые версии навыков. Модель не запускалась. Проверьте /skills и подключите нужные пакеты повторно."
     else:
         text = "Запрос завершился ошибкой обработки. Готовый результат не получен."
     return reason, text
@@ -950,7 +956,7 @@ class Bridge:
                         role = "user"
                         if message_prompt(previous, parent) is None:
                             continue
-                        if chat_command(text) in {"stop", "status", "reset", "help", "model", "models", "effort", "efforts"}:
+                        if chat_command(text) in {"stop", "status", "reset", "help", "model", "models", "effort", "efforts", "skill", "skills"}:
                             continue
                     self._archive_message_materials(store, thread, previous_stamp, previous.get("media", []))
                     if not isinstance(text, str) or not text.strip():
@@ -1361,6 +1367,8 @@ class Bridge:
                     session = None
                 if any(item.get("stamp") == stamp for item in message.get("_thread_context", {}).get("material_errors", ())):
                     raise CodexTurnError("input_materials_unavailable")
+                if message.get("_skill_error"):
+                    raise CodexTurnError("skill_configuration_failed")
                 self._prepare_response_profile(parent, stamp, message)
                 if self._is_owner_task(message):
                     draft, files = self._task(parent, stamp, message, delivery_parent=delivery_parent)

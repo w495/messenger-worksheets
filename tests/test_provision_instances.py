@@ -5,7 +5,9 @@ from __future__ import annotations
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -53,6 +55,69 @@ class ProvisionInstancesTest(unittest.TestCase):
             previous_registry=previous,
             bot_token="fixture-bot-key" if fields.get("bot") else None,
         )
+
+    def test_fresh_and_updated_gateways_share_skills_root_without_worker_access(self):
+        """Новая установка и обновление используют один корень только в gateway env."""
+        entries = {"first": {"mode": "api", "invite": "a"},
+                   "second": {"mode": "codex", "invite": "b"}}
+        fresh = {"worker.env": {"WORKSHEET_CODEX_API_KEY": "fixture-api-key"}}
+        existing = self.existing()
+        for name in ("worker.env", "worker-sandbox-admin.env"):
+            existing[name]["WORKSHEET_SKILLS_ROOT"] = "/incorrect-worker-root"
+        for name, chat in (("first", CHAT_A), ("second", CHAT_B)):
+            existing[f"gateway-{name}.env"] = {
+                "WORKSHEET_MESSENGER_CHAT_ID": chat,
+                "WORKSHEET_SKILLS_ROOT": "/incorrect-gateway-root",
+            }
+        for profiles in (fresh, existing):
+            plan = self.plan(entries, {"first": CHAT_A, "second": CHAT_B}, existing=profiles)
+            for name in ("first", "second"):
+                self.assertEqual(plan["envs"][f"gateway-{name}.env"]["WORKSHEET_SKILLS_ROOT"],
+                                 instance_config.SKILLS_ROOT)
+            for name, values in plan["envs"].items():
+                if name.startswith("worker"):
+                    self.assertNotIn("WORKSHEET_SKILLS_ROOT", values)
+
+    def test_both_installers_create_private_storage_and_refuse_symlinks(self):
+        """Оба настоящих блока установки закрывают каталог и не обходят ссылки."""
+        deployment = Path(__file__).resolve().parents[1] / "deployment"
+        setup_end = '  "${skills_root}"\n'
+        runner = (
+            'set -eu\nskills_root=$1\n'
+            'install() {\n'
+            '  [ "$*" = "-d -m 0700 -o worksheet-gateway -g worksheet-gateway $skills_root" ] || exit 91\n'
+            '  command install -d -m 0700 "$skills_root"\n'
+            '}\n'
+        )
+        for name in ("install.sh", "install_admin_helper.sh"):
+            source = (deployment / name).read_text()
+            self.assertIn(f"skills_root={instance_config.SKILLS_ROOT}\n", source)
+            start = source.index('if [ -L "${skills_root}" ]; then\n')
+            end = source.index(setup_end, start) + len(setup_end)
+            setup = runner + source[start:end]
+            with self.subTest(installer=name), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory)
+                root = base / "skills"
+                result = subprocess.run(["sh", "-c", setup, name, str(root)],
+                                        env={"PATH": os.defpath}, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+                root.rmdir()
+                for existing in (True, False):
+                    target = base / ("actual" if existing else "missing")
+                    if existing:
+                        target.mkdir(mode=0o755)
+                        target.chmod(0o755)
+                    root.symlink_to(target, target_is_directory=True)
+                    result = subprocess.run(["sh", "-c", setup, name, str(root)],
+                                            env={"PATH": os.defpath}, capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertTrue(root.is_symlink())
+                    if existing:
+                        self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+                    else:
+                        self.assertFalse(target.exists())
+                    root.unlink()
 
     def test_single_codex_needs_no_api_key_or_second_chat(self):
         """Один main/codex получает только native worker и собственный gateway."""

@@ -136,6 +136,7 @@ class InstallModesTest(unittest.TestCase):
             ("install_root=/opt/messenger-worksheets", f"install_root={installation}"),
             ("config_target=/etc/messenger-worksheets", f"config_target={configuration}"),
             ("unit_target=/etc/systemd/system", f"unit_target={units}"),
+            ("skills_root=/var/lib/messenger-worksheets-skills", f"skills_root={directory / 'skills'}"),
         ):
             self.assertIn(original, source)
             source = source.replace(original, replacement)
@@ -192,6 +193,10 @@ class InstallModesTest(unittest.TestCase):
                         worker = dict(line.split("=", 1) for line in worker_path.read_text().splitlines())
                         self.assertFalse(worker.get("WORKSHEET_CODEX_API_KEY"))
                     self.assertIn(OAUTH, (configuration / "gateway.env").read_text())
+                    self.assertIn(f"WORKSHEET_SKILLS_ROOT={directory / 'skills'}\n",
+                                  (configuration / "gateway.env").read_text())
+                    self.assertEqual((directory / "skills").stat().st_mode & 0o777, 0o700)
+                    self.assertNotIn("WORKSHEET_SKILLS_ROOT", worker_path.read_text())
                     self.assertEqual(list((directory / "temporary").iterdir()), [])
 
     def test_api_asks_for_key_and_keeps_it_only_in_private_worker_environment(self):

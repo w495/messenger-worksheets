@@ -9,12 +9,12 @@ import json
 import re
 import time
 
-from messenger_codex.bridge import strip_prompt_comments
+from messenger_codex.bridge import message_prompt, strip_prompt_comments
 from .model_presentation import CATALOG_PAGE_BREAK, catalogue_pages
 from .text_messages import MAX_MESSAGE_UNITS, split_messages, utf16_length
 
 
-COMMANDS = frozenset({"stop", "status", "reset", "help", "model", "models", "effort", "efforts", "plan", "review"})
+COMMANDS = frozenset({"stop", "status", "reset", "help", "model", "models", "effort", "efforts", "plan", "review", "skill", "skills"})
 EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
 ACTIVE_STATES = frozenset({"running", "cancelling", "unknown"})
 TERMINAL_STATES = frozenset({"cancelled", "completed", "failed"})
@@ -75,11 +75,11 @@ def parse_chat_command(text: str) -> tuple[str, str] | None:
         if cleaned.startswith(wrapper) and cleaned.endswith(wrapper):
             cleaned = cleaned[len(wrapper):-len(wrapper)].strip()
             break
-        prefix = re.match(re.escape(wrapper) + r"(/(?:model|models|effort|efforts|plan|review))" + re.escape(wrapper), cleaned, re.IGNORECASE)
+        prefix = re.match(re.escape(wrapper) + r"(/(?:model|models|effort|efforts|plan|review|skills|skill))" + re.escape(wrapper), cleaned, re.IGNORECASE)
         if prefix:
             cleaned = prefix[1] + cleaned[prefix.end():]
             break
-    match = re.fullmatch(r"/(stop|status|reset|help|models|model|efforts|effort|plan|review)(?:\s+([\s\S]*))?", cleaned, re.IGNORECASE)
+    match = re.fullmatch(r"/(stop|status|reset|help|models|model|efforts|effort|plan|review|skills|skill)(?:\s+([\s\S]*))?", cleaned, re.IGNORECASE)
     if match is None:
         return None
     name, arguments = match[1].lower(), (match[2] or "").strip()
@@ -142,6 +142,8 @@ class ChatCommandMixin:
         очереди. /reset возвращает None вместо старой native-сессии; команды
         и их ответы не входят в модельный контекст и не создают /task.
         """
+        if message_prompt(message, parent) is None:
+            return session
         parsed = parse_chat_command(message.get("text") or "")
         if parsed is None:
             return super()._respond(parent, stamp, prompt, message, session)
@@ -645,6 +647,7 @@ class ChatCommandMixin:
             "/efforts [chat|task] — уровни выбранной модели текущего режима и их назначение.",
             "/plan <запрос> — составить план без изменения файлов.",
             "/review <запрос> — проверить код или материалы без исправлений.",
+            "/skills — навыки треда, чата и установки; /skill — создание, импорт, просмотр, подключение и публикация.",
             "",
         ]
         instance = os.environ.get("WORKSHEET_INSTANCE_NAME", "")
@@ -784,6 +787,9 @@ class ChatCommandMixin:
                 result = self._effort_command(thread, parse_chat_command(message.get("text") or "")[1])
             elif command == "efforts":
                 result = self._efforts_text(thread, parse_chat_command(message.get("text") or "")[1])
+            elif command in {"skill", "skills"}:
+                handler = getattr(self, "_skill_command", None)
+                result = handler(parent, stamp, message, command, parse_chat_command(message.get("text") or "")[1]) if callable(handler) else "Навыки в этом транспорте недоступны."
             elif command in {"plan", "review"}:
                 result = f"Формат: /{command} <запрос>. Режим работает без изменения файлов."
             else:
@@ -884,9 +890,11 @@ class ChatCommandMixin:
         self._recover_pending_stops(thread)
         controls = []
         for stamp, message in self.messenger.new_messages(parent=thread, after=after):
-            if self._is_our_reply(message):
+            if message_prompt(message, thread) is None or self._is_our_reply(message):
                 continue
             command = chat_command(message.get("text") or "")
+            if command == "skill" and parse_chat_command(message.get("text") or "")[1].split()[:1] in (["create"], ["import"], ["export"]):
+                continue
             if command is not None and command not in {"plan", "review"}:
                 controls.append((stamp, message, command))
         # Остановка из уже прочитанной пачки обрабатывается до справок и delivery.

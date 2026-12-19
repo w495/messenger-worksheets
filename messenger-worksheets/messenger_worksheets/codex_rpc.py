@@ -21,7 +21,7 @@ from urllib.error import HTTPError
 from urllib.request import HTTPSHandler, Request as HTTPRequest, build_opener
 import uuid
 
-from .codex_worker import CodexExecutionError, MAX_HISTORY_BYTES, MAX_IMAGE_BYTES, MAX_RESULT_BYTES, Request, execute
+from .codex_worker import CodexExecutionError, MAX_HISTORY_BYTES, MAX_IMAGE_BYTES, MAX_INPUT_BYTES, MAX_RESULT_BYTES, Request, execute
 from .model_http import JobCancelled, JobCleanupFailed, cancellation_scope, check_cancellation
 from .worksheet import NoRedirect
 
@@ -30,7 +30,6 @@ JOB_PATH = "/v1/codex-worksheet-jobs"
 WORKSPACE_PATH = JOB_PATH + "/workspace"
 EXECUTION_PROFILE_PATH = JOB_PATH + "/execution-profile"
 WORKSPACE_REPLY_BYTES = 8 * 1024 * 1024
-MAX_INPUT_BYTES = ((MAX_IMAGE_BYTES + MAX_HISTORY_BYTES + 2) // 3) * 4 + 512 * 1024
 MAX_OUTPUT_BYTES = ((MAX_RESULT_BYTES + 2) // 3) * 4 + 128 * 1024
 TRANSPORT_KEY = "WORKSHEET_CODEX_TRANSPORT_TOKEN"
 TASK_RPC_TIMEOUT_ENV = "WORKSHEET_CODEX_TASK_RPC_TIMEOUT"
